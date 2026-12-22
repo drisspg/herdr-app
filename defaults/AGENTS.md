@@ -1164,7 +1164,7 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `herdr-app shot` shows its place empty.
 - A web page stays on those origins. A link that leads elsewhere or asks for a
   new window opens in the person's browser if it is http(s); any other address
-  is refused.
+  is refused. `alert`, `confirm` and `prompt` show native dialogs on the window.
 - Images and SVGs are referenced from `~/.config/herdr-app`:
   `image("mods/<name>/logo.svg")` (full color), `svg("mods/<name>/icon.svg")`
   (tinted with the text color). Saving an asset under `mods/` updates every

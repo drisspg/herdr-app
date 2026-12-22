@@ -2,14 +2,14 @@
 //! as it would in a browser tab, within what [`super::route`] lets it reach.
 
 use super::{Place, Route, route};
-use block2::Block;
+use block2::{Block, RcBlock};
 use objc2::{
     MainThreadMarker, MainThreadOnly, class, define_class, extern_class, msg_send,
     rc::Retained,
-    runtime::{AnyObject, NSObject},
+    runtime::{AnyObject, Bool, NSObject},
 };
-use objc2_app_kit::{NSResponder, NSView};
-use objc2_foundation::{NSRect, NSString, NSURL, NSURLRequest};
+use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSResponder, NSTextField, NSView};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest};
 
 #[link(name = "WebKit", kind = "framework")]
 unsafe extern "C" {}
@@ -71,6 +71,30 @@ define_class!(
             follow(&url, route(&url, Place::NewWindow, false, &[]));
             std::ptr::null_mut()
         }
+
+        // Without these three WebKit answers a page's dialogs itself, at once, as if canceled.
+        #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn alert(&self, _: &AnyObject, message: &NSString, frame: &AnyObject, done: &Block<dyn Fn()>) {
+            let done = done.copy();
+            self.ask(message, frame, None, false, move |_| done.call(()));
+        }
+
+        #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn confirm(&self, _: &AnyObject, message: &NSString, frame: &AnyObject, done: &Block<dyn Fn(Bool)>) {
+            let done = done.copy();
+            self.ask(message, frame, None, true, move |ok| done.call((Bool::new(ok),)));
+        }
+
+        #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
+        fn prompt(&self, _: &AnyObject, message: &NSString, text: Option<&NSString>, frame: &AnyObject, done: &Block<dyn Fn(*mut NSString)>) {
+            let field = NSTextField::textFieldWithString(text.unwrap_or(&NSString::new()), self.mtm());
+            field.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(260.0, 24.0)));
+            let (done, typed) = (done.copy(), field.clone());
+            self.ask(message, frame, Some(&field), true, move |ok| {
+                let text = ok.then(|| typed.stringValue());
+                done.call((text.as_deref().map_or(std::ptr::null_mut(), |text| std::ptr::from_ref(text).cast_mut()),));
+            });
+        }
     }
 );
 
@@ -95,6 +119,40 @@ impl Page {
             let _: *mut AnyObject = msg_send![&*page, loadRequest: &*NSURLRequest::requestWithURL(&address)];
             Ok(page)
         }
+    }
+
+    /// Shows a page's dialog as a sheet on its window. `answer` gets whether OK ended it; the page's
+    /// script waits until then, and WebKit requires that it is always called.
+    fn ask(&self, message: &NSString, frame: &AnyObject, field: Option<&NSTextField>, cancel: bool, answer: impl Fn(bool) + 'static) {
+        let Some(window) = self.window() else { return answer(false) };
+        let alert = NSAlert::new(self.mtm());
+        alert.setMessageText(&NSString::from_str(&format!("{} says", site(frame))));
+        alert.setInformativeText(message);
+        alert.addButtonWithTitle(&NSString::from_str("OK"));
+        if cancel {
+            // AppKit gives a button of this name the Escape key.
+            alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+        }
+        if let Some(field) = field {
+            alert.setAccessoryView(Some(field));
+            alert.window().setInitialFirstResponder(Some(field));
+        }
+        let ended = RcBlock::new(move |button| answer(button == NSAlertFirstButtonReturn));
+        alert.beginSheetModalForWindow_completionHandler(&window, Some(&ended));
+    }
+}
+
+/// Who a dialog is from: the host and port of the `WKFrameInfo` that asked for it.
+fn site(frame: &AnyObject) -> String {
+    // SAFETY: `frame` is a WKFrameInfo; its origin's port is 0 when it is the scheme's own.
+    let (host, port): (Retained<NSString>, isize) = unsafe {
+        let origin: Retained<AnyObject> = msg_send![frame, securityOrigin];
+        (msg_send![&*origin, host], msg_send![&*origin, port])
+    };
+    match port {
+        _ if host.is_empty() => "This page".into(),
+        0 => host.to_string(),
+        port => format!("{host}:{port}"),
     }
 }
 
