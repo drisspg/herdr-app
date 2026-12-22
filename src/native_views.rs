@@ -4,7 +4,8 @@
 //! view GPUI composites beneath its own drawing, so popups and anything painted later cover it, and
 //! it moves, clips and hides with its element. Its pixels never pass through GPUI's renderer.
 //!
-//! A page belongs to the mod copies that show it and is detached when the last of them closes.
+//! A page belongs to the mod copies that show it and is detached soon after the last of them closes:
+//! a mod that reloads is a new copy, and finds its page, with what was typed in it, still there.
 //!
 //! Two rules say what a page gets: [`route`] which addresses load in it, and which are handed to the
 //! person's browser; [`PAGE_KEYS`] which keys it gets while it has the keyboard.
@@ -234,7 +235,7 @@ mod mac {
             effects.replace(format!("native-view:{url}"), "", window, cx, move |_| {
                 hold(&held, owner);
                 crate::mods::request(crate::mods::Request::PageAttached);
-                Box::new(move |_: &mut App| release(&held, owner))
+                Box::new(move |cx: &mut App| release(held, owner, cx))
             })?;
             Ok(slot)
         })?;
@@ -293,18 +294,31 @@ mod mac {
         });
     }
 
-    /// Ends one hold. Dropping the last one drops GPUI's handle, which takes the view out of the window.
-    pub(super) fn release(url: &str, owner: EntityId) {
-        SLOTS.with_borrow_mut(|slots| {
-            let unheld = slots.get_mut(url).is_some_and(|slot| {
+    /// How long a page nothing shows waits for a reloaded mod to show it again.
+    pub(super) const RELOAD: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// Ends one hold. A page left without any is dropped after [`RELOAD`], and with it GPUI's handle,
+    /// which takes the view out of the window.
+    pub(super) fn release(url: String, owner: EntityId, cx: &mut App) {
+        let unheld = SLOTS.with_borrow_mut(|slots| {
+            slots.get_mut(&url).is_some_and(|slot| {
                 slot.owners.retain(|held| *held != owner);
                 slot.owners.is_empty()
-            });
-            if unheld {
-                tracing::debug!("native view detached: {url}");
-                slots.remove(url);
-            }
+            })
         });
+        if !unheld {
+            return;
+        }
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(RELOAD).await;
+            SLOTS.with_borrow_mut(|slots| {
+                if slots.get(&url).is_some_and(|slot| slot.owners.is_empty()) {
+                    tracing::debug!("native view detached: {url}");
+                    slots.remove(&url);
+                }
+            });
+        })
+        .detach();
     }
 
     #[cfg(test)]
@@ -424,15 +438,26 @@ mod tests {
         use gpui::AppContext as _;
 
         let [first, second] = [(); 2].map(|()| cx.new(|_| ()).entity_id());
-        let context = cx.add_empty_window();
-        context.update(|window, cx| {
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
             mac::attach("http://test/".into(), mac::open_page("http://test/").unwrap(), window, cx).unwrap();
         });
         mac::hold("http://test/", first);
         mac::hold("http://test/", second);
-        mac::release("http://test/", first);
+        let release = |owner, cx: &mut gpui::VisualTestContext| cx.update(|_, cx| mac::release("http://test/".into(), owner, cx));
+        let wait = |cx: &mut gpui::VisualTestContext| {
+            cx.executor().advance_clock(mac::RELOAD);
+            cx.run_until_parked();
+        };
+        release(first, cx);
+        wait(cx);
         assert!(mac::is_attached("http://test/"), "one mod copy still shows it");
-        mac::release("http://test/", second);
+        release(second, cx);
+        mac::hold("http://test/", first);
+        wait(cx);
+        assert!(mac::is_attached("http://test/"), "the mod reloaded");
+        release(first, cx);
+        wait(cx);
         assert!(!mac::is_attached("http://test/"), "nothing shows it any more");
     }
 }
