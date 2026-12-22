@@ -5,7 +5,7 @@ mod route;
 
 use crate::{links::OPENED, settings::ORIGINS};
 use objc2::{MainThreadMarker, MainThreadOnly as _, msg_send, rc::Retained};
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEventMask, NSView, NSWindow, NSWindowStyleMask};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowStyleMask};
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize};
 use page::Page;
 use route::{Place, Route, route};
@@ -21,6 +21,7 @@ pub fn main() {
         ("a_frame_shows_another_allowed_origin", a_frame_shows_another_allowed_origin),
         ("a_script_cannot_leave_the_allowed_origins", a_script_cannot_leave_the_allowed_origins),
         ("an_address_that_cannot_be_reached_is_shown_once_it_can", an_address_that_cannot_be_reached_is_shown_once_it_can),
+        ("a_dead_link_leaves_the_page_as_it_was", a_dead_link_leaves_the_page_as_it_was),
     ];
     let filter: Vec<String> = std::env::args().skip(1).filter(|arg| !arg.starts_with('-')).collect();
     let app = NSApplication::sharedApplication(mtm());
@@ -169,4 +170,29 @@ fn an_address_that_cannot_be_reached_is_shown_once_it_can() {
     run_for(Duration::from_millis(500));
     let site = Site::on(TcpListener::bind(origin.trim_start_matches("http://")).unwrap(), "");
     wait("it is asked for again", || site.times("/") == 1);
+}
+
+fn a_dead_link_leaves_the_page_as_it_was() {
+    let dead = nobody();
+    let site = Site::new(&format!("<a id=link href='{dead}'></a><script>fetch('/following').then(() => link.click()); onmousedown = () => fetch('/alive')</script>"));
+    let pane = Pane::open(&site.origin, &[&site.origin, &dead]);
+    wait("the page follows its link", || site.times("/following") == 1);
+    run_for(Duration::from_secs(2));
+    click(&pane, 300.0, 200.0);
+    wait("the page still runs", || site.times("/alive") == 1);
+    assert_eq!(site.times("/"), 1);
+}
+
+/// Clicks at a place in the window, from its lower left, as AppKit delivers a click.
+fn click(pane: &Pane, x: f64, y: f64) {
+    for (kind, pressure) in [(NSEventType::LeftMouseDown, 1.0), (NSEventType::LeftMouseUp, 0.0)] {
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind, NSPoint::new(x, y), NSEventModifierFlags::empty(), 0.0, pane.window.windowNumber(), None, 0, 1, pressure,
+        )
+        .unwrap();
+        match kind {
+            NSEventType::LeftMouseDown => pane.page.mouseDown(&event),
+            _ => pane.page.mouseUp(&event),
+        }
+    }
 }

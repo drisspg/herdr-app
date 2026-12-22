@@ -1165,7 +1165,8 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
 - A web page stays on those origins. A link that leads elsewhere or asks for a
   new window opens in the person's browser if it is http(s); any other address
   is refused. `alert`, `confirm` and `prompt` show native dialogs on the window.
-  An address that cannot be reached says so and tries again.
+  A page whose first load fails says so and tries again; one that is shown
+  stays when a link fails.
 - A web page has the keyboard while its pane is the focused one, as a terminal
   does: after a click, `pane.go`, `pane.focus` or coming back to its tab. The mod
   needs no code for it.

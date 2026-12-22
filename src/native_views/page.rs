@@ -10,6 +10,7 @@ use objc2::{
 };
 use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSResponder, NSTextField, NSView};
 use objc2_foundation::{NSError, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, NSURLErrorFailingURLErrorKey, NSURLRequest, NSUndoManager};
+use std::cell::Cell;
 
 #[link(name = "WebKit", kind = "framework")]
 unsafe extern "C" {}
@@ -27,13 +28,19 @@ const ALLOW: isize = 1;
 /// `WKNavigationTypeLinkActivated`.
 const LINK_ACTIVATED: isize = 0;
 
+pub(super) struct State {
+    undo: Retained<NSUndoManager>,
+    /// Whether the view shows a page of its site, and not nothing or one of our messages.
+    loaded: Cell<bool>,
+}
+
 define_class!(
     // SAFETY: WKWebView has no subclassing requirements beyond its designated initializer, and
     // the delegate methods below have the signatures WebKit declares.
     #[unsafe(super(WKWebView))]
     #[thread_kind = MainThreadOnly]
     #[name = "HerdrPage"]
-    #[ivars = Retained<NSUndoManager>]
+    #[ivars = State]
     pub(super) struct Page;
 
     impl Page {
@@ -41,20 +48,20 @@ define_class!(
         /// one page would take back what was typed in another.
         #[unsafe(method_id(undoManager))]
         fn undo_manager(&self) -> Option<Retained<NSUndoManager>> {
-            Some(self.ivars().clone())
+            Some(self.ivars().undo.clone())
         }
 
         #[unsafe(method(undo:))]
         fn undo(&self, _: Option<&AnyObject>) {
-            if self.ivars().canUndo() {
-                self.ivars().undo();
+            if self.ivars().undo.canUndo() {
+                self.ivars().undo.undo();
             }
         }
 
         #[unsafe(method(redo:))]
         fn redo(&self, _: Option<&AnyObject>) {
-            if self.ivars().canRedo() {
-                self.ivars().redo();
+            if self.ivars().undo.canRedo() {
+                self.ivars().undo.redo();
             }
         }
     }
@@ -85,13 +92,24 @@ define_class!(
             decide.call((if route == Route::Load { ALLOW } else { CANCEL },));
         }
 
-        /// WebKit leaves the view blank for good. A server on this machine is often only starting
-        /// or restarting, so the page says what is wrong and asks again until it is there.
+        #[unsafe(method(webView:didCommitNavigation:))]
+        fn committed(&self, _: &AnyObject, _: Option<&AnyObject>) {
+            // Our own messages are at about:blank.
+            self.ivars().loaded.set(self.site_address().is_some());
+        }
+
+        /// A page that is there stays as it was, with what was typed in it. Without one WebKit leaves
+        /// the view blank for good: a server on this machine is often only starting or restarting, so
+        /// the view says what is wrong and asks again until it is there.
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
         fn unreachable(&self, _: &AnyObject, _: Option<&AnyObject>, error: &NSError) {
             // A refused or replaced navigation ends here too, and is no fault of the server's.
             // SAFETY: a constant of Foundation's.
             if *error.domain() != *unsafe { NSURLErrorDomain } || error.code() == NSURLErrorCancelled {
+                return;
+            }
+            if self.ivars().loaded.get() {
+                tracing::warn!("native_web: a link of the page failed: {}", error.localizedDescription());
                 return;
             }
             // SAFETY: Foundation puts the NSURL that failed under this key.
@@ -118,6 +136,7 @@ define_class!(
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn crashed(&self, _: &AnyObject) {
             tracing::warn!("native_web: the page's process ended; loading it again");
+            self.ivars().loaded.set(false);
             // SAFETY: a plain message to a live view.
             let _: *mut AnyObject = unsafe { msg_send![self, reload] };
         }
@@ -164,7 +183,10 @@ impl Page {
     pub(super) fn open(url: &str) -> anyhow::Result<Retained<Self>> {
         let mtm = MainThreadMarker::new().ok_or_else(|| anyhow::anyhow!("web views belong to the main thread"))?;
         let address = NSURL::URLWithString(&NSString::from_str(url)).ok_or_else(|| anyhow::anyhow!("not a URL: {url}"))?;
-        let this = Self::alloc(mtm).set_ivars(NSUndoManager::new(mtm));
+        let this = Self::alloc(mtm).set_ivars(State {
+            undo: NSUndoManager::new(mtm),
+            loaded: Cell::new(false),
+        });
         // SAFETY: plain WebKit calls on the main thread. The view keeps weak references to its
         // delegates, so being its own does not keep it alive.
         unsafe {
@@ -180,6 +202,13 @@ impl Page {
             let _: *mut AnyObject = msg_send![&*page, loadRequest: &*NSURLRequest::requestWithURL(&address)];
             Ok(page)
         }
+    }
+
+    /// The address of the page the view shows, if it is one of a site.
+    fn site_address(&self) -> Option<Retained<NSURL>> {
+        // SAFETY: a plain message to a live view.
+        let address: Option<Retained<NSURL>> = unsafe { msg_send![self, URL] };
+        address.filter(|address| address.scheme().is_some_and(|scheme| scheme.to_string().starts_with("http")))
     }
 
     /// Shows a page's dialog as a sheet on its window. `answer` gets whether OK ended it; the page's
