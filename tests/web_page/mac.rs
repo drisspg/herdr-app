@@ -1,0 +1,172 @@
+#[path = "../../src/native_views/page.rs"]
+mod page;
+#[path = "../../src/native_views/route.rs"]
+mod route;
+
+use crate::{links::OPENED, settings::ORIGINS};
+use objc2::{MainThreadMarker, MainThreadOnly as _, msg_send, rc::Retained};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEventMask, NSView, NSWindow, NSWindowStyleMask};
+use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize};
+use page::Page;
+use route::{Place, Route, route};
+use std::{
+    io::{BufRead as _, BufReader, Write as _},
+    net::TcpListener,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+pub fn main() {
+    let tests: &[(&str, fn())] = &[
+        ("a_frame_shows_another_allowed_origin", a_frame_shows_another_allowed_origin),
+        ("a_script_cannot_leave_the_allowed_origins", a_script_cannot_leave_the_allowed_origins),
+        ("an_address_that_cannot_be_reached_is_shown_once_it_can", an_address_that_cannot_be_reached_is_shown_once_it_can),
+    ];
+    let filter: Vec<String> = std::env::args().skip(1).filter(|arg| !arg.starts_with('-')).collect();
+    let app = NSApplication::sharedApplication(mtm());
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    app.finishLaunching();
+    let mut failed = false;
+    for (name, test) in tests.iter().filter(|(name, _)| filter.is_empty() || filter.iter().any(|part| name.contains(part.as_str()))) {
+        let ok = std::panic::catch_unwind(test).is_ok();
+        println!("test {name} ... {}", if ok { "ok" } else { "FAILED" });
+        failed |= !ok;
+    }
+    std::process::exit(failed.into());
+}
+
+fn mtm() -> MainThreadMarker {
+    MainThreadMarker::new().unwrap()
+}
+
+/// Runs AppKit and WebKit until `done`. The limit is for a machine under load.
+fn wait(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < deadline, "never happened: {what}");
+        run_for(Duration::from_millis(10));
+    }
+}
+
+fn run_for(time: Duration) {
+    let app = NSApplication::sharedApplication(mtm());
+    let end = Instant::now() + time;
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        let until = NSDate::dateWithTimeIntervalSinceNow(left.as_secs_f64());
+        // SAFETY: a constant of Foundation's.
+        let mode = unsafe { NSDefaultRunLoopMode };
+        if let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true) {
+            app.sendEvent(&event);
+        }
+    }
+}
+
+/// A web server on this machine: one page at `/`, and a record of every path asked for.
+struct Site {
+    origin: String,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl Site {
+    fn new(page: &str) -> Self {
+        Self::on(TcpListener::bind("127.0.0.1:0").unwrap(), page)
+    }
+
+    fn on(listener: TcpListener, page: &str) -> Self {
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (page, log) = (format!("<!doctype html><title>page</title>{page}"), asked.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (page, log) = (page.clone(), log.clone());
+                std::thread::spawn(move || {
+                    let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                    // Connections WebKit opens ahead of need ask for nothing.
+                    let Some(path) = lines.next().and_then(|line| line.split(' ').nth(1).map(str::to_owned)) else { return };
+                    lines.take_while(|line| !line.is_empty()).for_each(drop);
+                    let body = if path == "/" { page.as_str() } else { "" };
+                    log.lock().unwrap().push(path);
+                    let _ = write!(&stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        Self { origin, asked }
+    }
+
+    fn times(&self, path: &str) -> usize {
+        self.asked.lock().unwrap().iter().filter(|asked| *asked == path).count()
+    }
+}
+
+/// An address on this machine nothing answers at.
+fn nobody() -> String {
+    format!("http://{}", TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap())
+}
+
+/// A page in a pane: a view of the window.
+struct Pane {
+    window: Retained<NSWindow>,
+    page: Retained<Page>,
+}
+
+impl Pane {
+    /// Shows `url`, with only `origins` allowed.
+    fn open(url: &str, origins: &[&str]) -> Self {
+        *ORIGINS.lock().unwrap() = origins.iter().map(|origin| origin.to_string()).collect();
+        OPENED.lock().unwrap().clear();
+        let size = NSSize::new(600.0, 400.0);
+        // SAFETY: Rust owns the window, so closing it must not release it too.
+        let window = unsafe {
+            let window = NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm()),
+                NSRect::new(NSPoint::new(-10000.0, -10000.0), size),
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                false,
+            );
+            window.setReleasedWhenClosed(false);
+            window
+        };
+        let bounds = NSRect::new(NSPoint::ZERO, size);
+        let pane = NSView::initWithFrame(NSView::alloc(mtm()), bounds);
+        let page = Page::open(url).unwrap();
+        page.setFrame(bounds);
+        // Off screen counts as hidden, and macOS suspends the process of a hidden page.
+        // SAFETY: a setter of WebKit's own.
+        let _: () = unsafe { msg_send![&*page, _setWindowOcclusionDetectionEnabled: false] };
+        pane.addSubview(&page);
+        window.contentView().unwrap().addSubview(&pane);
+        window.orderBack(None);
+        Self { window, page }
+    }
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        self.page.removeFromSuperview();
+        self.window.close();
+    }
+}
+
+fn a_frame_shows_another_allowed_origin() {
+    let framed = Site::new("<script>parent.postMessage('hello', '*')</script>");
+    let site = Site::new(&format!("<script>onmessage = event => fetch('/' + event.data)</script><iframe src='{}'></iframe>", framed.origin));
+    let _pane = Pane::open(&site.origin, &[&site.origin, &framed.origin]);
+    wait("the frame talks to its page", || site.times("/hello") == 1);
+}
+
+fn a_script_cannot_leave_the_allowed_origins() {
+    let other = Site::new("");
+    let site = Site::new(&format!("<script>location = '{}'; setTimeout(() => fetch('/still-here'), 500)</script>", other.origin));
+    let _pane = Pane::open(&site.origin, &[&site.origin]);
+    wait("the page goes on", || site.times("/still-here") == 1);
+    assert_eq!(other.times("/"), 0);
+}
+
+fn an_address_that_cannot_be_reached_is_shown_once_it_can() {
+    let origin = nobody();
+    let _pane = Pane::open(&origin, &[&origin]);
+    run_for(Duration::from_millis(500));
+    let site = Site::on(TcpListener::bind(origin.trim_start_matches("http://")).unwrap(), "");
+    wait("it is asked for again", || site.times("/") == 1);
+}

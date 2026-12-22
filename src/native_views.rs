@@ -17,10 +17,12 @@ use herdr_shell::{
     FrozenComponentRegistry, MaterializeRequest,
 };
 use std::sync::Arc;
-use url::Url;
 
 #[cfg(target_os = "macos")]
 mod page;
+mod route;
+
+use route::{Place, Route, route};
 
 /// Whether a mod may show `url` here, and what to tell it when it may not. `origins` is what the person
 /// allows, or None while native views are off.
@@ -47,52 +49,6 @@ fn origins() -> Option<Vec<String>> {
     }
     let settings = crate::settings::get();
     settings.native_views.then(|| settings.native_view_origins.clone())
-}
-
-/// Where an address would be shown.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Place {
-    /// The view itself.
-    Page,
-    /// A frame inside the page.
-    Frame,
-    /// A window of its own: `target="_blank"`, `window.open`.
-    NewWindow,
-}
-
-/// What becomes of an address a page asks for.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Route {
-    Load,
-    /// The person's default browser opens it.
-    Browser,
-    Refuse,
-}
-
-/// The view shows `origins` only. A link that leads elsewhere, and any new window, goes to the
-/// person's browser if it is http(s); nothing else is ever launched. Frames load any web content,
-/// as the page could show it without one. `about:blank` is where the view's own messages are shown.
-fn route(url: &str, place: Place, link: bool, origins: &[String]) -> Route {
-    let Ok(url) = Url::parse(url) else { return Route::Refuse };
-    let web = matches!(url.scheme(), "http" | "https");
-    match place {
-        Place::Page if web && origins.iter().any(|origin| has_origin(&url, origin)) => Route::Load,
-        Place::Page if web && link => Route::Browser,
-        Place::Page if url.as_str() == "about:blank" => Route::Load,
-        Place::Frame if web || matches!(url.scheme(), "about" | "blob" | "data") => Route::Load,
-        Place::NewWindow if web => Route::Browser,
-        _ => Route::Refuse,
-    }
-}
-
-/// Whether `url` is of `origin`: `https://host`, `http://host:3000`, or `http://host:*` for every port.
-fn has_origin(url: &Url, origin: &str) -> bool {
-    let (origin, any_port) = origin.strip_suffix(":*").map_or((origin, false), |origin| (origin, true));
-    Url::parse(origin).is_ok_and(|origin| {
-        origin.scheme() == url.scheme()
-            && origin.host() == url.host()
-            && (any_port || origin.port_or_known_default() == url.port_or_known_default())
-    })
 }
 
 /// The elements mods import from the shell's component module. Declared on every platform, so
@@ -329,7 +285,8 @@ mod mac {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{*, route::has_origin};
+    use url::Url;
 
     #[test]
     fn the_catalog_declares_the_element() {
