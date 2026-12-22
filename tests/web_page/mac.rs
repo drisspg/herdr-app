@@ -22,6 +22,8 @@ pub fn main() {
         ("a_script_cannot_leave_the_allowed_origins", a_script_cannot_leave_the_allowed_origins),
         ("an_address_that_cannot_be_reached_is_shown_once_it_can", an_address_that_cannot_be_reached_is_shown_once_it_can),
         ("a_dead_link_leaves_the_page_as_it_was", a_dead_link_leaves_the_page_as_it_was),
+        ("a_crashed_page_is_loaded_again_unless_it_keeps_crashing", a_crashed_page_is_loaded_again_unless_it_keeps_crashing),
+        ("a_crashed_page_waits_for_its_server", a_crashed_page_waits_for_its_server),
     ];
     let filter: Vec<String> = std::env::args().skip(1).filter(|arg| !arg.starts_with('-')).collect();
     let app = NSApplication::sharedApplication(mtm());
@@ -181,6 +183,48 @@ fn a_dead_link_leaves_the_page_as_it_was() {
     click(&pane, 300.0, 200.0);
     wait("the page still runs", || site.times("/alive") == 1);
     assert_eq!(site.times("/"), 1);
+}
+
+fn crash(pane: &Pane) {
+    // SAFETY: WebKit's own name for the process of a page, which is no one else's.
+    unsafe {
+        let process: i32 = msg_send![&*pane.page, _webProcessIdentifier];
+        assert!(process > 1);
+        libc::kill(process, libc::SIGKILL);
+    }
+}
+
+fn a_crashed_page_is_loaded_again_unless_it_keeps_crashing() {
+    let site = Site::new("<script>fetch('/ran')</script>");
+    let pane = Pane::open(&site.origin, &[&site.origin]);
+    for times in 1..=4 {
+        wait("the page runs", || site.times("/ran") == times);
+        crash(&pane);
+    }
+    run_for(Duration::from_secs(3));
+    assert_eq!(site.times("/ran"), 4, "it was loaded a fifth time");
+    // What is shown instead has a way back.
+    click(&pane, 200.0, 376.0);
+    wait("the person loads it again", || site.times("/ran") == 5);
+}
+
+fn a_crashed_page_waits_for_its_server() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    // The listener is closed after one page: what it sends says so.
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let served = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        BufReader::new(&stream).lines().map_while(Result::ok).take_while(|line| !line.is_empty()).for_each(drop);
+        let _ = write!(&stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi");
+    });
+    let pane = Pane::open(&origin, &[&origin]);
+    wait("the page is served", || served.is_finished());
+    // SAFETY: a plain message to a live view.
+    wait("the page is shown", || !unsafe { msg_send![&*pane.page, isLoading] });
+    crash(&pane);
+    run_for(Duration::from_secs(1));
+    let site = Site::on(TcpListener::bind(origin.trim_start_matches("http://")).unwrap(), "");
+    wait("it is asked for again", || site.times("/") == 1);
 }
 
 /// Clicks at a place in the window, from its lower left, as AppKit delivers a click.

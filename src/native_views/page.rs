@@ -10,7 +10,7 @@ use objc2::{
 };
 use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSResponder, NSTextField, NSView};
 use objc2_foundation::{NSError, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, NSURLErrorFailingURLErrorKey, NSURLRequest, NSUndoManager};
-use std::cell::Cell;
+use std::{cell::{Cell, RefCell}, time::{Duration, Instant}};
 
 #[link(name = "WebKit", kind = "framework")]
 unsafe extern "C" {}
@@ -28,10 +28,16 @@ const ALLOW: isize = 1;
 /// `WKNavigationTypeLinkActivated`.
 const LINK_ACTIVATED: isize = 0;
 
+/// A page that crashes more often than this within a minute is not loaded again by itself.
+const CRASHES: usize = 3;
+
 pub(super) struct State {
     undo: Retained<NSUndoManager>,
+    /// The address the view was opened for.
+    address: Retained<NSURL>,
     /// Whether the view shows a page of its site, and not nothing or one of our messages.
     loaded: Cell<bool>,
+    crashes: RefCell<Vec<Instant>>,
 }
 
 define_class!(
@@ -114,12 +120,10 @@ define_class!(
             }
             // SAFETY: Foundation puts the NSURL that failed under this key.
             let Some(address) = error.userInfo().objectForKey(unsafe { NSURLErrorFailingURLErrorKey }).and_then(|url| url.downcast::<NSURL>().ok()) else { return };
-            let text = NSString::from_str(&unreachable_page(&address.host().map(|host| host.to_string()).unwrap_or_default(), &error.localizedDescription().to_string()));
-            // SAFETY: plain messages to a live view, which the delayed one keeps alive until then.
-            unsafe {
-                let _: *mut AnyObject = msg_send![self, loadHTMLString: &*text, baseURL: None::<&NSURL>];
-                let _: () = msg_send![self, performSelector: sel!(retry:), withObject: &*address, afterDelay: 2.0f64];
-            }
+            let host = address.host().map(|host| host.to_string()).unwrap_or_default();
+            self.say(&format!("Can’t reach {}. {} Trying again…", html(&host), html(&error.localizedDescription().to_string())));
+            // SAFETY: a plain message to a live view, which it keeps alive until then.
+            let _: () = unsafe { msg_send![self, performSelector: sel!(retry:), withObject: &*address, afterDelay: 2.0f64] };
         }
 
         #[unsafe(method(retry:))]
@@ -128,17 +132,27 @@ define_class!(
             if self.window().is_none() {
                 return;
             }
-            // SAFETY: a plain message to a live view.
-            let _: *mut AnyObject = unsafe { msg_send![self, loadRequest: &*NSURLRequest::requestWithURL(address)] };
+            self.load(address);
         }
 
-        /// A crashed page is a blank view too.
+        /// A crashed page is a blank view too. Loading a page that crashes every time would go on forever.
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn crashed(&self, _: &AnyObject) {
-            tracing::warn!("native_web: the page's process ended; loading it again");
+            let address = self.site_address().unwrap_or_else(|| self.ivars().address.clone());
             self.ivars().loaded.set(false);
-            // SAFETY: a plain message to a live view.
-            let _: *mut AnyObject = unsafe { msg_send![self, reload] };
+            let crashes = {
+                let mut crashes = self.ivars().crashes.borrow_mut();
+                crashes.retain(|at| at.elapsed() < Duration::from_secs(60));
+                crashes.push(Instant::now());
+                crashes.len()
+            };
+            if crashes > CRASHES {
+                tracing::warn!("native_web: the page's process ended {crashes} times within a minute");
+                let link = address.absoluteString().map(|address| address.to_string()).unwrap_or_default();
+                return self.say(&format!("This page keeps crashing. <a href=\"{}\">Load it again</a>", html(&link)));
+            }
+            tracing::warn!("native_web: the page's process ended; loading it again");
+            self.load(&address);
         }
     }
 
@@ -185,7 +199,9 @@ impl Page {
         let address = NSURL::URLWithString(&NSString::from_str(url)).ok_or_else(|| anyhow::anyhow!("not a URL: {url}"))?;
         let this = Self::alloc(mtm).set_ivars(State {
             undo: NSUndoManager::new(mtm),
+            address: address.clone(),
             loaded: Cell::new(false),
+            crashes: RefCell::default(),
         });
         // SAFETY: plain WebKit calls on the main thread. The view keeps weak references to its
         // delegates, so being its own does not keep it alive.
@@ -199,9 +215,21 @@ impl Page {
             let _: () = msg_send![&*page, setUIDelegate: &*page];
             // Pinch zooms the page, as in Safari (off by default in a bare web view).
             let _: () = msg_send![&*page, setAllowsMagnification: true];
-            let _: *mut AnyObject = msg_send![&*page, loadRequest: &*NSURLRequest::requestWithURL(&address)];
+            page.load(&address);
             Ok(page)
         }
+    }
+
+    fn load(&self, address: &NSURL) {
+        // SAFETY: a plain message to a live view.
+        let _: *mut AnyObject = unsafe { msg_send![self, loadRequest: &*NSURLRequest::requestWithURL(address)] };
+    }
+
+    /// Shows a message of ours in place of the page.
+    fn say(&self, message: &str) {
+        let page = format!("<meta name=color-scheme content='light dark'><body style='font: 13px -apple-system; padding: 16px'>{message}");
+        // SAFETY: a plain message to a live view.
+        let _: *mut AnyObject = unsafe { msg_send![self, loadHTMLString: &*NSString::from_str(&page), baseURL: None::<&NSURL>] };
     }
 
     /// The address of the page the view shows, if it is one of a site.
@@ -246,13 +274,8 @@ fn site(frame: &AnyObject) -> String {
     }
 }
 
-fn unreachable_page(host: &str, reason: &str) -> String {
-    let text = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;");
-    format!(
-        "<meta name=color-scheme content='light dark'><body style='font: 13px -apple-system; padding: 16px'>Can’t reach {}. {} Trying again…",
-        text(host),
-        text(reason)
-    )
+fn html(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;")
 }
 
 /// The address a `WKNavigationAction` asks for.
