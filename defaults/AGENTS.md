@@ -1163,12 +1163,12 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   one on another system, while the setting is off, or for an origin not in
   `native_view_origins`, throws. `herdr-app shot` shows its place empty.
 - A web page stays on those origins. A link that leads elsewhere or asks for a
-  new window opens in the person's browser if it is http(s); any other address
-  is refused. `alert`, `confirm` and `prompt` show native dialogs on the window;
-  a page out of sight gets "canceled" at once.
-  A page whose first load fails says so and tries again; one that is shown
-  stays when a link fails. One that crashes is loaded again, up to three times
-  a minute.
+  new window opens in the person's browser if it is http(s) and they clicked or
+  pressed a key for it; any other address is refused. Frames in the page may
+  show any site. `alert`, `confirm` and `prompt` show native dialogs on the
+  window; a page out of sight gets "canceled" at once. A page whose first load
+  fails says so and tries again; one that is shown stays when a link fails.
+  One that crashes is loaded again, up to three times a minute.
 - A web page has the keyboard while its pane is the focused one, as a terminal
   does: after a click, `pane.go`, `pane.focus` or coming back to its tab. The mod
   needs no code for it.

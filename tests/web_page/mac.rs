@@ -28,6 +28,7 @@ pub fn main() {
         ("a_dialog_ends_when_its_page_is_hidden_or_closed", a_dialog_ends_when_its_page_is_hidden_or_closed),
         ("a_dialog_lets_the_app_quit", a_dialog_lets_the_app_quit),
         ("return_answers_a_dialog_only_for_the_page_being_typed_in", return_answers_a_dialog_only_for_the_page_being_typed_in),
+        ("only_a_click_or_key_opens_the_browser_and_only_once", only_a_click_or_key_opens_the_browser_and_only_once),
     ];
     let filter: Vec<String> = std::env::args().skip(1).filter(|arg| !arg.starts_with('-')).collect();
     let app = NSApplication::sharedApplication(mtm());
@@ -290,6 +291,14 @@ fn return_answers_a_dialog_only_for_the_page_being_typed_in() {
     }
 }
 
+fn key(window: &NSWindow, characters: &str, code: u16) -> Retained<NSEvent> {
+    let characters = NSString::from_str(characters);
+    NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::empty(), 0.0, window.windowNumber(), None, &characters, &characters, false, code,
+    )
+    .unwrap()
+}
+
 /// Clicks at a place in the window, from its lower left, as AppKit delivers a click.
 fn click(pane: &Pane, x: f64, y: f64) {
     for (kind, pressure) in [(NSEventType::LeftMouseDown, 1.0), (NSEventType::LeftMouseUp, 0.0)] {
@@ -301,5 +310,32 @@ fn click(pane: &Pane, x: f64, y: f64) {
             NSEventType::LeftMouseDown => pane.page.mouseDown(&event),
             _ => pane.page.mouseUp(&event),
         }
+    }
+}
+
+fn only_a_click_or_key_opens_the_browser_and_only_once() {
+    let opened = || OPENED.lock().unwrap().len();
+    // The page follows its link by itself, and three times for each click on it.
+    for target in ["", "target=_blank"] {
+        let site = Site::new(&format!(
+            "<a id=link {target} href='https://example.com/' style='position: fixed; inset: 0'>out</a>
+            <script>
+                const follow = () => {{ link.click(); link.focus(); fetch('/followed') }};
+                onclick = event => {{ if (event.isTrusted) {{ setTimeout(follow, 100); setTimeout(follow, 200) }} }};
+                setTimeout(follow, 100);
+            </script>"
+        ));
+        let pane = Pane::open(&site.origin, &[&site.origin]);
+        wait("the page follows its link", || site.times("/followed") == 1);
+        run_for(Duration::from_millis(500));
+        assert_eq!(opened(), 0, "no one clicked");
+        click(&pane, 300.0, 200.0);
+        wait("the page follows its link again", || site.times("/followed") == 3);
+        run_for(Duration::from_millis(500));
+        assert_eq!(opened(), 1);
+        // Return on a focused link is as good as a click.
+        pane.window.makeFirstResponder(Some(&pane.page));
+        pane.page.keyDown(&key(&pane.window, "\r", 36));
+        wait("the key opens it", || opened() == 2);
     }
 }

@@ -8,7 +8,7 @@ use objc2::{
     rc::Retained, sel,
     runtime::{AnyObject, Bool, NSObject},
 };
-use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSResponder, NSTextField, NSView, NSWindow};
+use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSEvent, NSResponder, NSTextField, NSView, NSWindow};
 use objc2_foundation::{NSError, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, NSURLErrorFailingURLErrorKey, NSURLRequest, NSUndoManager};
 use std::{cell::{Cell, RefCell}, time::{Duration, Instant}};
 
@@ -28,6 +28,10 @@ const ALLOW: isize = 1;
 /// `WKNavigationTypeLinkActivated`.
 const LINK_ACTIVATED: isize = 0;
 
+/// How long after a click or key press a page may still open the person's browser: as long as
+/// browsers let a page act on one.
+const ACTING: Duration = Duration::from_secs(5);
+
 /// A page that crashes more often than this within a minute is not loaded again by itself.
 const CRASHES: usize = 3;
 
@@ -38,6 +42,8 @@ pub(super) struct State {
     /// Whether the view shows a page of its site, and not nothing or one of our messages.
     loaded: Cell<bool>,
     crashes: RefCell<Vec<Instant>>,
+    /// The last click or key press in the page that has opened nothing yet.
+    acted: Cell<Option<Instant>>,
     /// The dialog last shown for the page.
     dialog: RefCell<Option<Retained<NSAlert>>>,
 }
@@ -71,6 +77,48 @@ define_class!(
             if self.ivars().undo.canRedo() {
                 self.ivars().undo.redo();
             }
+        }
+    }
+
+    /// What the person does in the page. AppKit reports it here; nothing a script does arrives this way.
+    impl Page {
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            self.act();
+            // SAFETY: WebKit's own handling of the same message, here and below.
+            let _: () = unsafe { msg_send![super(self), mouseDown: event] };
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            self.act();
+            let _: () = unsafe { msg_send![super(self), mouseUp: event] };
+        }
+
+        #[unsafe(method(otherMouseUp:))]
+        fn other_mouse_up(&self, event: &NSEvent) {
+            self.act();
+            let _: () = unsafe { msg_send![super(self), otherMouseUp: event] };
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            self.act();
+            let _: () = unsafe { msg_send![super(self), keyDown: event] };
+        }
+
+        /// A key held with Command or Control.
+        #[unsafe(method(performKeyEquivalent:))]
+        fn key_equivalent(&self, event: &NSEvent) -> bool {
+            self.act();
+            unsafe { msg_send![super(self), performKeyEquivalent: event] }
+        }
+
+        /// The person may have chosen "Open Link" from it.
+        #[unsafe(method(didCloseMenu:withEvent:))]
+        fn menu_closed(&self, menu: &AnyObject, event: Option<&NSEvent>) {
+            self.act();
+            let _: () = unsafe { msg_send![super(self), didCloseMenu: menu, withEvent: event] };
         }
     }
 
@@ -124,7 +172,7 @@ define_class!(
                 return decide.call((ALLOW,));
             }
             let route = route(&url, place, link, &crate::settings::get().native_view_origins);
-            follow(&url, route);
+            self.follow(&url, route);
             decide.call((if route == Route::Load { ALLOW } else { CANCEL },));
         }
 
@@ -192,7 +240,7 @@ define_class!(
         #[unsafe(method(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
         fn new_window(&self, _: &AnyObject, _: &AnyObject, action: &AnyObject, _: &AnyObject) -> *mut AnyObject {
             let url = requested(action);
-            follow(&url, route(&url, Place::NewWindow, false, &[]));
+            self.follow(&url, route(&url, Place::NewWindow, false, &[]));
             std::ptr::null_mut()
         }
 
@@ -232,6 +280,7 @@ impl Page {
             address: address.clone(),
             loaded: Cell::new(false),
             crashes: RefCell::default(),
+            acted: Cell::new(None),
             dialog: RefCell::new(None),
         });
         // SAFETY: plain WebKit calls on the main thread. The view keeps weak references to its
@@ -268,6 +317,22 @@ impl Page {
         // SAFETY: a plain message to a live view.
         let address: Option<Retained<NSURL>> = unsafe { msg_send![self, URL] };
         address.filter(|address| address.scheme().is_some_and(|scheme| scheme.to_string().starts_with("http")))
+    }
+
+    fn act(&self) {
+        self.ivars().acted.set(Some(Instant::now()));
+    }
+
+    /// Opens an address of the page where [`route`] says. A script can follow a link as well as the
+    /// person can, so each click or key press opens the browser once, and nothing else does.
+    fn follow(&self, url: &str, route: Route) {
+        match route {
+            Route::Load => {}
+            Route::Browser if self.ivars().acted.take().is_some_and(|at| at.elapsed() < ACTING) => {
+                crate::links::open(&crate::links::Target::Url(url.to_owned()));
+            }
+            Route::Browser | Route::Refuse => tracing::info!("native_web: refused to open {url}"),
+        }
     }
 
     /// GPUI hides and removes the view in the middle of its own work, and ending a dialog makes AppKit
@@ -336,12 +401,4 @@ fn requested(action: &AnyObject) -> String {
     // SAFETY: `action` is a WKNavigationAction, whose request is never nil.
     let request: Retained<NSURLRequest> = unsafe { msg_send![action, request] };
     request.URL().and_then(|url| url.absoluteString()).map(|url| url.to_string()).unwrap_or_default()
-}
-
-fn follow(url: &str, route: Route) {
-    match route {
-        Route::Load => {}
-        Route::Browser => crate::links::open(&crate::links::Target::Url(url.to_owned())),
-        Route::Refuse => tracing::info!("native_web: refused to open {url}"),
-    }
 }
