@@ -548,6 +548,8 @@ pub enum Request {
     Run { name: String, args: Value },
     OpenOverlay { id: String, spec: Value },
     CloseOverlay { id: String },
+    /// A web page a mod shows can take the keyboard now (native_views.rs).
+    PageAttached,
     /// The OS window's title; `None` restores the default.
     SetWindowTitle(Option<String>),
     /// The app icon's badge (the Dock on macOS); `None` clears it.

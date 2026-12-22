@@ -163,6 +163,18 @@ fn reserve_shortcuts(page: &gpui::NativeView) {
     crate::macos::reserve_actions(page);
 }
 
+/// What gives the keyboard to the pages the mod copy drawn by `view` shows. Empty until they are attached,
+/// which [`crate::mods::Request::PageAttached`] tells.
+pub fn page_focus(view: gpui::EntityId, cx: &gpui::App) -> Vec<gpui::FocusHandle> {
+    #[cfg(target_os = "macos")]
+    return mac::page_focus(view, cx);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (view, cx);
+        Vec::new()
+    }
+}
+
 struct Native;
 
 impl ComponentMaterializer for Native {
@@ -180,23 +192,23 @@ impl ComponentMaterializer for Native {
 #[cfg(target_os = "macos")]
 mod mac {
     use super::{PAGE_CONTEXT, PageEdit};
-    use gpui::{AnyElement, App, InteractiveElement as _, IntoElement as _, ParentElement as _, Refineable as _, Styled as _, div};
+    use gpui::{AnyElement, App, EntityId, Focusable as _, InteractiveElement as _, IntoElement as _, ParentElement as _, Refineable as _, Styled as _, div};
     use herdr_shell::MaterializeRequest;
     use objc2::{msg_send, rc::Retained, runtime::{AnyObject, Sel}};
-    use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr::NonNull};
+    use std::{cell::RefCell, collections::BTreeMap, ffi::c_void, ptr::NonNull};
 
-    /// One platform view and how many mod copies show it.
+    /// One platform view and the mod copies that show it, by the view that draws each.
     #[derive(Clone)]
     pub(super) struct Slot {
         view: Retained<AnyObject>,
         native: gpui::NativeView,
         window: gpui::AnyWindowHandle,
-        owners: usize,
+        owners: Vec<EntityId>,
     }
 
     thread_local! {
         /// The attached pages by address: mod copies naming the same page share one view.
-        static SLOTS: RefCell<HashMap<String, Slot>> = RefCell::new(HashMap::new());
+        static SLOTS: RefCell<BTreeMap<String, Slot>> = const { RefCell::new(BTreeMap::new()) };
     }
 
     pub(super) fn materialize(mut request: MaterializeRequest<'_>) -> anyhow::Result<AnyElement> {
@@ -210,16 +222,18 @@ mod mac {
         }
         let url = request.payload().downcast_ref::<String>().ok_or_else(|| anyhow::anyhow!("not a native element"))?.clone();
         let effects = request.app_effects()?;
+        let owner = effects.view_id();
         let slot = request.with_window_app(|window, cx| {
             let slot = match attached(&url, window) {
                 Some(slot) => slot,
-                None => attach(url.clone(), super::page::Page::open(&url)?.into(), window, cx)?,
+                None => attach(url.clone(), open_page(&url)?, window, cx)?,
             };
             // Each mod copy showing the view holds it, once; its hold ends when the copy closes.
             let held = url.clone();
             effects.replace(format!("native-view:{url}"), "", window, cx, move |_| {
-                hold(&held);
-                Box::new(move |_: &mut App| release(&held))
+                hold(&held, owner);
+                crate::mods::request(crate::mods::Request::PageAttached);
+                Box::new(move |_: &mut App| release(&held, owner))
             })?;
             Ok(slot)
         })?;
@@ -233,6 +247,15 @@ mod mac {
             })
             .child(native)
             .into_any_element())
+    }
+
+    pub(super) fn open_page(url: &str) -> anyhow::Result<Retained<AnyObject>> {
+        // Tests run off the main thread, where there are no web views. Any object stands in for
+        // one: the test window never touches it.
+        if cfg!(test) {
+            return Ok(objc2_foundation::NSString::from_str(url).into());
+        }
+        Ok(super::page::Page::open(url)?.into())
     }
 
     /// The view already attached to this window for `url`.
@@ -249,7 +272,7 @@ mod mac {
         native.set_background(crate::settings::color("background"), cx);
         super::reserve_shortcuts(&native);
         SLOTS.with_borrow_mut(|slots| {
-            let owners = slots.get(&url).map_or(0, |old| old.owners);
+            let owners = slots.get(&url).map_or_else(Vec::new, |old| old.owners.clone());
             tracing::debug!("native view attached: {url}");
             let slot = Slot { view, native, window: window.window_handle(), owners };
             slots.insert(url, slot.clone());
@@ -257,20 +280,24 @@ mod mac {
         })
     }
 
-    pub(super) fn hold(url: &str) {
+    pub(super) fn page_focus(view: EntityId, cx: &App) -> Vec<gpui::FocusHandle> {
+        SLOTS.with_borrow(|slots| slots.values().filter(|slot| slot.owners.contains(&view)).map(|slot| slot.native.focus_handle(cx)).collect())
+    }
+
+    pub(super) fn hold(url: &str, owner: EntityId) {
         SLOTS.with_borrow_mut(|slots| {
             if let Some(slot) = slots.get_mut(url) {
-                slot.owners += 1;
+                slot.owners.push(owner);
             }
         });
     }
 
     /// Ends one hold. Dropping the last one drops GPUI's handle, which takes the view out of the window.
-    pub(super) fn release(url: &str) {
+    pub(super) fn release(url: &str, owner: EntityId) {
         SLOTS.with_borrow_mut(|slots| {
             let unheld = slots.get_mut(url).is_some_and(|slot| {
-                slot.owners = slot.owners.saturating_sub(1);
-                slot.owners == 0
+                slot.owners.retain(|held| *held != owner);
+                slot.owners.is_empty()
             });
             if unheld {
                 tracing::debug!("native view detached: {url}");
@@ -392,20 +419,18 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[gpui::test]
     fn a_view_is_detached_when_the_last_mod_copy_showing_it_closes(cx: &mut gpui::TestAppContext) {
-        use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
+        use gpui::AppContext as _;
 
+        let [first, second] = [(); 2].map(|()| cx.new(|_| ()).entity_id());
         let context = cx.add_empty_window();
         context.update(|window, cx| {
-            // Any object stands in for the view: the test window never touches it.
-            // SAFETY: a plain allocation.
-            let view: Retained<AnyObject> = unsafe { msg_send![class!(NSObject), new] };
-            mac::attach("http://test/".into(), view, window, cx).unwrap();
+            mac::attach("http://test/".into(), mac::open_page("http://test/").unwrap(), window, cx).unwrap();
         });
-        mac::hold("http://test/");
-        mac::hold("http://test/");
-        mac::release("http://test/");
+        mac::hold("http://test/", first);
+        mac::hold("http://test/", second);
+        mac::release("http://test/", first);
         assert!(mac::is_attached("http://test/"), "one mod copy still shows it");
-        mac::release("http://test/");
+        mac::release("http://test/", second);
         assert!(!mac::is_attached("http://test/"), "nothing shows it any more");
     }
 }

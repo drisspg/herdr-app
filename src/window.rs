@@ -1881,8 +1881,8 @@ impl AppWindow {
         } else if pane_changed {
             // Outside an agent view, the agent shown later follows the focused pane.
             self.agent = None;
-            // A mod pane takes the keyboard on a click; until then the window holds
-            // it, so another tab's terminal can't keep it (and pull its tab back).
+            // A mod pane without a web page takes the keyboard on a click; until then the
+            // window holds it, so another tab's terminal can't keep it (and pull its tab back).
             if no_dialog {
                 focused.and_then(|p| self.pane_focus(&p, cx)).unwrap_or_else(|| self.focus.clone()).focus(window, cx);
             }
@@ -1953,8 +1953,8 @@ impl AppWindow {
             self.focused_block = None;
         }
         // A mod block holding the keyboard gets it back (a popup over it closed).
-        if dialog.is_none() && self.focused_block.as_ref().is_some_and(|b| self.mod_block_shown(b)) {
-            self.focus.focus(window, cx);
+        if dialog.is_none() && let Some(block) = self.focused_block.as_ref().filter(|b| self.mod_block_shown(b)) {
+            self.pane_focus(block, cx).unwrap_or_else(|| self.focus.clone()).focus(window, cx);
             return self.hand_keyboard();
         }
         let shown = if terminal_block(self.shown_chrome(), self.focused_pane.as_deref()).is_some() {
@@ -2049,8 +2049,22 @@ impl AppWindow {
         }
     }
 
+    /// What takes the keyboard for a pane: its terminal, or the web page its mod shows.
     fn pane_focus(&self, pane: &str, cx: &App) -> Option<FocusHandle> {
-        self.pane_term(pane).map(|t| t.view.read(cx).focus_target(cx))
+        self.pane_term(pane).map(|t| t.view.read(cx).focus_target(cx)).or_else(|| self.page_focus(pane, cx).into_iter().next())
+    }
+
+    fn page_focus(&self, slot: &str, cx: &App) -> Vec<FocusHandle> {
+        let root = self.copies.get(slot).and_then(|copy| copy.root.as_ref());
+        root.map(|root| crate::native_views::page_focus(root.read(cx).content().entity_id(), cx)).unwrap_or_default()
+    }
+
+    /// The shown mod block whose web page has the keyboard.
+    fn focused_page(&self, window: &Window, cx: &App) -> Option<String> {
+        let focused = |slot: &str| self.page_focus(slot, cx).iter().any(|page| page.is_focused(window));
+        // Blocks naming the same address share one page: it stays with the pane that has it.
+        self.focused_pane.clone().filter(|pane| focused(pane))
+            .or_else(|| self.copies.keys().find(|slot| focused(slot) && self.mod_block_shown(slot)).cloned())
     }
 
     fn view_mod(&self, name: &str) -> Option<&Found> {
@@ -4101,7 +4115,7 @@ impl AppWindow {
         self.focused_block = Some(id.to_owned());
         self.sync(window, cx);
         if !self.overlays.iter().any(|o| o.kind.modal_keys()) {
-            self.focus.focus(window, cx);
+            self.pane_focus(id, cx).unwrap_or_else(|| self.focus.clone()).focus(window, cx);
             self.hand_keyboard();
         }
     }
@@ -4437,6 +4451,8 @@ impl AppWindow {
             Request::Run { name, args } => self.run(&name, args, window, cx),
             Request::OpenOverlay { id, spec } => self.open_overlay(id, spec, window, cx),
             Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
+            // Its pane was given the keyboard before there was a page to take it.
+            Request::PageAttached => self.refocus_pane(window, cx),
             Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or("Herdr")),
             Request::SetBadge(text) => crate::badge::set(text.as_deref()),
             Request::Refresh => self.refresh_mods(cx),
@@ -6146,13 +6162,16 @@ impl Render for AppWindow {
         crate::bench::frame_start();
         crate::terminal::next_frame();
         window.set_rem_size(px(settings::ui_font_size()));
-        // A terminal the person clicked into becomes the focused pane.
+        // A terminal or web page the person clicked into becomes the focused pane. A page takes
+        // its clicks itself, so the pane around it hears of none.
         let clicked = self
             .terms
             .iter()
             .find(|(_, t)| t.focus.is_focused(window))
-            .map(|(id, _)| id.clone());
-        if clicked.is_some() && self.focused_block.take().is_some() {
+            .map(|(id, _)| id.clone())
+            .or_else(|| self.focused_page(window, cx));
+        if clicked.is_some() && self.focused_block.is_some() && self.focused_block != clicked {
+            self.focused_block = None;
             self.publish(cx);
         }
         // A window's terminal with the keyboard is what focused() reports; the pane under it stays.
@@ -8121,6 +8140,91 @@ export default class TestSettings extends Settings {
         assert!(!pane_focused(cx), "hidden, the pane can't hold the keyboard");
         select("main", cx);
         assert!(pane_focused(cx));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_web_page_has_the_keyboard_whenever_its_pane_does() {
+        in_own_process("web_page_keyboard");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn web_page_keyboard(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("web_page_keyboard") {
+            return;
+        }
+        std::fs::create_dir_all(crate::mods::app_dir()).unwrap();
+        std::fs::write(crate::settings::path(), r#"{"native_views":true}"#).unwrap();
+        let page = r#"import { View, div } from "gpui-kit";
+import { native_web } from "gpui-component";
+import { props } from "herdr";
+export default class Page extends View {
+  render() { return div().size_full().child(native_web(props().url)); }
+}
+"#;
+        let (view, cx) = open_window(cx, "page", page, json!({ "id": "root", "type": "block", "content": { "tab": "active" } }));
+        let run = |name: &str, args: serde_json::Value, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| view.update(cx, |this, cx| this.run(name, args, window, cx)));
+            for _ in 0..3 {
+                cx.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                });
+                cx.run_until_parked();
+            }
+        };
+        // What has the keyboard, and the pane Herdr's commands act on.
+        let holders = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| {
+            let this = view.read(cx);
+            let terminal = this.terms.iter().find(|(_, t)| t.focus.is_focused(window)).map(|(pane, _)| pane.clone());
+            (terminal.or_else(|| this.focused_page(window, cx)), this.model.focused_pane())
+        });
+        let has_keyboard = |pane: &str| (Some(pane.to_owned()), Some(pane.to_owned()));
+
+        // A tab with a terminal and a page beside it, then a tab with another page.
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_space("s", "", "/tmp", crate::model::Tab::new("review", "", "terminal", "t1"));
+            this.sync(window, cx);
+        }));
+        run("pane.split", json!({ "direction": "right", "mod": "page", "props": { "url": "http://127.0.0.1:1/a" } }), cx);
+        let first = view.read_with(cx, |this, _| this.model.focused_pane().unwrap());
+        assert_eq!(holders(cx), has_keyboard(&first), "a new page takes the keyboard once it is there");
+        run("tab.new", json!({ "mod": "page", "props": { "url": "http://127.0.0.1:1/b" } }), cx);
+        let second = view.read_with(cx, |this, _| this.model.focused_pane().unwrap());
+        assert_eq!(holders(cx), has_keyboard(&second));
+
+        run("tab.select", json!({ "index": 1 }), cx);
+        assert_eq!(holders(cx), has_keyboard(&first), "its tab came back");
+        run("pane.go", json!({ "direction": "left" }), cx);
+        assert_eq!(holders(cx), has_keyboard("terminal"));
+        run("tab.select", json!({ "index": 2 }), cx);
+        run("tab.select", json!({ "index": 1 }), cx);
+        assert_eq!(holders(cx), has_keyboard("terminal"), "the terminal had it last");
+        run("pane.go", json!({ "direction": "right" }), cx);
+        assert_eq!(holders(cx), has_keyboard(&first));
+
+        // A popup over the page takes the keyboard and gives it back.
+        run("pane.focus", json!({ "pane": first }), cx);
+        cx.update(|window, cx| view.update(cx, |this, cx| this.open_overlay("over".into(), json!({ "kind": "dialog" }), window, cx)));
+        assert_eq!(holders(cx).0, None);
+        run("overlay.close", json!({}), cx);
+        assert_eq!(holders(cx), has_keyboard(&first));
+
+        // A click in the page reaches only the page: GPUI focuses it, and closing the pane then
+        // closes the page, not the terminal that had the keyboard before.
+        run("pane.go", json!({ "direction": "left" }), cx);
+        cx.update(|window, cx| {
+            let page = view.read(cx).pane_focus(&first, cx).unwrap();
+            page.focus(window, cx);
+        });
+        run("pane.close", json!({}), cx);
+        view.read_with(cx, |this, _| {
+            let tab = this.model.active_tab().unwrap();
+            assert_eq!((tab.id.as_str(), tab.root.panes().len()), ("review", 1));
+        });
+        assert_eq!(holders(cx), has_keyboard("terminal"));
     }
 
     #[test]

@@ -1414,6 +1414,11 @@ impl ComponentAppEffects {
         }
     }
 
+    /// The root view of the application this materialization belongs to.
+    pub fn view_id(&self) -> gpui::EntityId {
+        self.view.entity_id()
+    }
+
     pub fn replace(
         &self,
         key: impl Into<String>,
