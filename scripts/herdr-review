@@ -1,0 +1,144 @@
+#!/bin/bash
+# Herdr Review: this checkout as an app of its own, beside the installed Herdr, for reviewing in a pane.
+#
+#   scripts/herdr-review build           build dist/Herdr Review.app
+#   scripts/herdr-review start           start a test Pi Review server and open the app on it
+#   scripts/herdr-review open PR_URL     show a PR in a tab of its own
+#   scripts/herdr-review stop            stop that server (quit the app with cmd-Q)
+#
+# It shares nothing with Herdr: its settings are in ~/.config/herdr-review, its terminals in the
+# herdr-core session "herdr-review". The server has its own port and state, starts no reviews by
+# itself, and reaches GitHub through scripts/herdr-review-gh, which refuses writes. PI_REVIEW_DIR
+# names the Pi Review checkout to run, built with `npm run build`.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+name='Herdr Review'
+app="$PWD/dist/$name.app"
+home="$HOME/.config/herdr-review"
+state="$HOME/.local/state/herdr-review"
+port=${HERDR_REVIEW_PORT:-43187}
+pi_review=${PI_REVIEW_DIR:-$HOME/meta/pi-review-embed}
+session=herdr-review
+
+build() {
+  export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.95.0}" ZIG="${ZIG:-$HOME/.local/opt/zig-aarch64-macos-0.16.0/zig}"
+  cargo build --release --locked -p herdr-app
+  rm -rf "$app"
+  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+  cp "${CARGO_TARGET_DIR:-target}/release/herdr-app" "$app/Contents/MacOS/$name"
+  cp assets/icons/Herdr.icns "$app/Contents/Resources/Herdr.icns"
+  # LSEnvironment also applies when Finder or the Dock opens the app.
+  cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleExecutable</key><string>$name</string>
+    <key>CFBundleIdentifier</key><string>dev.drisspg.herdr-review</string>
+    <key>CFBundleName</key><string>$name</string>
+    <key>CFBundleDisplayName</key><string>$name</string>
+    <key>CFBundleIconFile</key><string>Herdr</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>LSEnvironment</key><dict>
+        <key>HERDR_APP_HOME</key><string>$home</string>
+        <key>HC_SESSION</key><string>$session</string>
+        <key>HERDR_APP_ID</key><string>herdr-review</string>
+        <key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+</dict></plist>
+PLIST
+  codesign --force --sign - "$app"
+  echo "Built $app"
+}
+
+# A home with web views on, the person's own shortcuts, and a mod that shows Pi Review as a pane.
+prepare_home() {
+  mkdir -p "$home/mods/review"
+  [ -e "$home/settings.json" ] || echo '{ "native_views": true, "telemetry": false }' > "$home/settings.json"
+  [ -e "$home/keys.json" ] || cp "$HOME/.config/herdr-app/keys.json" "$home/keys.json" 2>/dev/null || true
+  # Skips the welcome tour.
+  [ -e "$home/shared.json" ] || echo '{ "frame.welcomed": "herdr-review" }' > "$home/shared.json"
+  echo '{ "place": "none" }' > "$home/mods/review/mod.json"
+  cat > "$home/mods/review/main.js" <<'JS'
+import { View, div } from "gpui-kit";
+import { native_web } from "gpui-component";
+import { props } from "herdr";
+
+// A Pi Review page as a pane: tab.new { mod: "review", props: { url } }.
+export default class Review extends View {
+  render() {
+    return div().size_full().child(native_web(props().url));
+  }
+}
+JS
+}
+
+running() { [ -e "$state/server.pid" ] && kill -0 "$(cat "$state/server.pid")" 2>/dev/null; }
+
+start_server() {
+  running && return
+  mkdir -p "$state/bin"
+  ln -sf "$PWD/scripts/herdr-review-gh" "$state/bin/gh"
+  # Pi Review opens Pi beside the page with the herdr-app on its PATH: this one, not the installed one.
+  printf '#!/bin/bash\nexec "%s" "$@"\n' "$app/Contents/MacOS/$name" > "$state/bin/herdr-app"
+  chmod +x "$state/bin/herdr-app"
+  [ -e "$state/local.json" ] || echo '{ "piCommand": "~/dotfiles/scripts/pi-work" }' > "$state/local.json"
+  (
+    cd "$pi_review"
+    unset $(compgen -e | grep -E '^(PI|HC|HERDR)_' || true)
+    HERDR_APP_HOME="$home" HC_SESSION="$session" PI_REVIEW_LOCAL_CONFIG="$state/local.json" \
+      PATH="$state/bin:$PATH" PI_PR_REVIEW_PORT="$port" PI_REVIEW_STATE_PATH="$state/state.json" PI_REVIEW_CACHE_DIR="$state/cache" \
+      PI_REVIEW_DISABLE_AUTO_REVIEWS=1 PI_REVIEW_ACTIVITY_SYNC=0 nohup node dist-server/server.js > "$state/server.log" 2>&1 &
+    echo $! > "$state/server.pid"
+  )
+  for _ in $(seq 60); do
+    curl -fs -o /dev/null "http://127.0.0.1:$port/" && return
+    sleep 0.5
+  done
+  echo "Pi Review did not start: see $state/server.log" >&2
+  exit 1
+}
+
+command_in_app() { HERDR_APP_HOME="$home" HC_SESSION="$session" "$app/Contents/MacOS/$name" "$@"; }
+
+start() {
+  [ -d "$app" ] || build
+  prepare_home
+  start_server
+  open ${HERDR_REVIEW_OPEN_FLAGS:-} "$app"
+  for _ in $(seq 40); do
+    command_in_app status > /dev/null 2>&1 && break
+    sleep 0.5
+  done
+  # After the first time its tabs come back on their own.
+  if ! command_in_app ls | grep -q '"tabs"'; then
+    command_in_app do space.new --name Reviews --folder "$HOME" > /dev/null
+    show_page "Pi Review" '#/'
+  fi
+}
+
+# Panes naming the same address share one page, so each PR gets its own.
+show_page() {
+  command_in_app do tab.new "$(python3 -c 'import json,sys; print(json.dumps({"name": sys.argv[1], "mod": "review", "props": {"url": sys.argv[2]}}))' \
+    "$1" "http://127.0.0.1:$port/?embed=herdr$2")"
+}
+
+open_pr() {
+  local pr=${1:?open needs a PR URL}
+  show_page "#${pr##*/}" "#/review?pr=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$pr")"
+}
+
+stop() {
+  running && kill "$(cat "$state/server.pid")"
+  rm -f "$state/server.pid"
+}
+
+case "${1:-}" in
+  build|start|stop) "$1" ;;
+  open) open_pr "${2:-}" ;;
+  *) sed -n '2,13s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac

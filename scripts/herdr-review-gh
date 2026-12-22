@@ -1,0 +1,19 @@
+#!/bin/bash
+# The gh the test Pi Review server of scripts/herdr-review runs: reads pass, writes are refused.
+all=" $* "
+refuse() { echo "herdr-review: refused to write to GitHub: gh $1 …" >&2; exit 1; }
+gh=$(PATH=/opt/homebrew/bin:/usr/local/bin command -v gh) || { echo "gh is not installed" >&2; exit 127; }
+
+case "${1:-}" in
+  auth) [ "${2:-}" = status ] || [ "${2:-}" = token ] || refuse "auth ${2:-}" ;;
+  api)
+    grep -qiE ' (--method|-X)[ =]*(POST|PUT|PATCH|DELETE)' <<< "$all" && refuse api
+    if [ "${2:-}" = graphql ]; then
+      # Queries only, given on the command line where they can be read.
+      grep -qiwE 'mutation|query=@.*|--input' <<< "$all" && refuse "api graphql"
+    elif grep -qE ' (-f|-F|--field|--raw-field|--input)[ =]?' <<< "$all" && ! grep -qiE ' (--method|-X)[ =]*GET' <<< "$all"; then
+      refuse api # fields make gh send a POST
+    fi ;;
+  *) refuse "${1:-}" ;;
+esac
+exec "$gh" "$@"
