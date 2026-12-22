@@ -229,13 +229,13 @@ mod mac {
         // Shown for the frame or two the view trails its element after a move or resize.
         native.set_background(crate::settings::color("background"), cx);
         super::reserve_shortcuts(&native);
-        SLOTS.with_borrow_mut(|slots| {
-            let owners = slots.get(&url).map_or_else(Vec::new, |old| old.owners.clone());
-            tracing::debug!("native view attached: {url}");
-            let slot = Slot { view, native, window: window.window_handle(), owners };
-            slots.insert(url, slot.clone());
-            Ok(slot)
-        })
+        tracing::debug!("native view attached: {url}");
+        let owners = SLOTS.with_borrow(|slots| slots.get(&url).map_or_else(Vec::new, |old| old.owners.clone()));
+        let slot = Slot { view, native, window: window.window_handle(), owners };
+        // A dropped page leaves its window, which can call back in here: never while SLOTS is borrowed.
+        let old = SLOTS.with_borrow_mut(|slots| slots.insert(url, slot.clone()));
+        drop(old);
+        Ok(slot)
     }
 
     pub(super) fn page_focus(view: EntityId, cx: &App) -> Vec<gpui::FocusHandle> {
@@ -267,12 +267,14 @@ mod mac {
         }
         cx.spawn(async move |cx| {
             cx.background_executor().timer(RELOAD).await;
-            SLOTS.with_borrow_mut(|slots| {
-                if slots.get(&url).is_some_and(|slot| slot.owners.is_empty()) {
-                    tracing::debug!("native view detached: {url}");
-                    slots.remove(&url);
-                }
+            // Dropped outside the borrow, as in `attach`.
+            let unheld = SLOTS.with_borrow_mut(|slots| {
+                let unheld = slots.get(&url).is_some_and(|slot| slot.owners.is_empty());
+                unheld.then(|| slots.remove(&url)).flatten()
             });
+            if unheld.is_some() {
+                tracing::debug!("native view detached: {url}");
+            }
         })
         .detach();
     }
@@ -387,6 +389,53 @@ mod tests {
         for keys in ["j", "shift-c", "enter", "escape", "cmd-enter", "cmd-f", "cmd-b"] {
             assert!(bound(keys).is_none(), "{keys} never reached the page");
         }
+    }
+
+    /// A view that looks at the attached pages as it goes, as AppKit and WebKit can make one do.
+    #[cfg(target_os = "macos")]
+    mod leaving {
+        use objc2::{AnyThread as _, define_class, msg_send, rc::Retained, runtime::NSObject};
+
+        define_class!(
+            // SAFETY: NSObject has no subclassing requirements.
+            #[unsafe(super(NSObject))]
+            #[name = "HerdrLeavingView"]
+            #[ivars = ()]
+            pub struct LeavingView;
+        );
+
+        impl LeavingView {
+            pub fn new() -> Retained<Self> {
+                // SAFETY: NSObject's own initializer.
+                unsafe { msg_send![super(Self::alloc().set_ivars(())), init] }
+            }
+        }
+
+        impl Drop for LeavingView {
+            fn drop(&mut self) {
+                super::mac::is_attached("");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn a_page_that_goes_may_look_at_the_others(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        let owner = cx.new(|_| ()).entity_id();
+        let cx = cx.add_empty_window();
+        for _ in 0..2 {
+            // The second takes the place of the first.
+            cx.update(|window, cx| {
+                mac::attach("http://leaving/".into(), leaving::LeavingView::new().into(), window, cx).unwrap();
+            });
+        }
+        mac::hold("http://leaving/", owner);
+        cx.update(|_, cx| mac::release("http://leaving/".into(), owner, cx));
+        cx.executor().advance_clock(mac::RELOAD);
+        cx.run_until_parked();
+        assert!(!mac::is_attached("http://leaving/"));
     }
 
     #[cfg(target_os = "macos")]
