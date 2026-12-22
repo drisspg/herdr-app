@@ -528,7 +528,7 @@ impl Core {
     /// Starts a program in a new core terminal and returns its address (`tN`).
     /// Starts a terminal, here or on another machine (`on`: its name in `hc machine ls`).
     pub fn run(&self, argv: Vec<String>, cwd: Option<String>, labels: Value, on: Option<&str>, size: Option<(u16, u16)>, display: Value) -> Result<String> {
-        let env = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "herdr"});
+        let env = terminal_env(on, std::env::var("HERDR_APP_HOME").ok());
         let mut params = json!({"argv": argv, "cwd": cwd, "env": env, "labels": labels, "on": on, "keep": true, "display": display});
         // Released cores ignore unknown parameters, including when forwarding to another machine.
         if let Some((cols, rows)) = size {
@@ -644,6 +644,16 @@ impl Core {
         drop(routes);
         self.send(channel, CLOSE, &[]);
     }
+}
+
+/// What a new terminal on `on` is told about this app, whose own `HERDR_APP_HOME` is `home`. The core passes
+/// on none of our environment, and without that one `herdr-app` there talks to the usual window, not to this.
+fn terminal_env(on: Option<&str>, home: Option<String>) -> Value {
+    let mut env = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "herdr"});
+    if let (None, Some(home)) = (on, home) {
+        env["HERDR_APP_HOME"] = home.into();
+    }
+    env
 }
 
 impl Drop for Core {
@@ -984,6 +994,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         core.call("terminal.kill", json!({"terminal": t})).unwrap();
+    }
+
+    #[test]
+    fn a_terminal_talks_to_the_window_that_started_it() {
+        let home = Some("/scratch/home".to_owned());
+        assert_eq!(terminal_env(None, home.clone())["HERDR_APP_HOME"], "/scratch/home");
+        // Another machine has no such folder, and the usual window needs no telling.
+        assert_eq!(terminal_env(Some("vps"), home)["HERDR_APP_HOME"], Value::Null);
+        assert_eq!(terminal_env(None, None)["HERDR_APP_HOME"], Value::Null);
     }
 
     fn hello(generation: u64, version: &str, methods: &[&str]) -> Value {
