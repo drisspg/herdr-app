@@ -415,6 +415,9 @@ pub struct Person {
     /// Let mods show native views (native_views.rs). macOS only; off unless set to true.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub native_views: bool,
+    /// The origins those pages may come from (`native_views::route`).
+    #[serde(skip_serializing_if = "is_this_machine")]
+    pub native_view_origins: Vec<String>,
     /// Minimum terminal text contrast ratio; 1 leaves program colors unchanged.
     pub minimum_contrast: f32,
     /// macOS Option sends Alt shortcuts, or follows the keyboard layout.
@@ -467,6 +470,15 @@ fn is_true(b: &bool) -> bool {
     *b
 }
 
+/// Where native views load from unless the person says otherwise: servers on this machine.
+fn this_machine() -> Vec<String> {
+    vec!["http://127.0.0.1:*".into()]
+}
+
+fn is_this_machine(origins: &Vec<String>) -> bool {
+    *origins == this_machine()
+}
+
 impl Default for Person {
     fn default() -> Self {
         Person {
@@ -489,6 +501,7 @@ impl Default for Person {
             copy_on_select: true,
             pane_scrollbars: true,
             native_views: false,
+            native_view_origins: this_machine(),
             minimum_contrast: 1.0,
             option_as_alt: OptionAsAlt::Auto,
             appearance: Appearance::System,
@@ -534,6 +547,7 @@ pub struct Settings {
     /// A draggable scroll position thumb at a terminal pane's right edge.
     pub pane_scrollbars: bool,
     pub native_views: bool,
+    pub native_view_origins: Vec<String>,
     /// Space between a terminal's edge and its text, in px: [x, y].
     pub terminal_padding: [f32; 2],
     /// 0..1: below 1, what's behind a terminal shows through.
@@ -588,6 +602,7 @@ impl Default for Settings {
             colors: BTreeMap::new(),
             pane_scrollbars: true,
             native_views: false,
+            native_view_origins: this_machine(),
             terminal_padding: [10.0, 6.0],
             terminal_opacity: 1.0,
             clipboard_write: true,
@@ -635,6 +650,7 @@ impl Settings {
             colors,
             pane_scrollbars: person.pane_scrollbars,
             native_views: person.native_views,
+            native_view_origins: person.native_view_origins.clone(),
             terminal_padding: look.terminal_padding.unwrap_or(d.terminal_padding),
             terminal_opacity: look.terminal_opacity.unwrap_or(1.0).clamp(0.0, 1.0),
             sounds: person.sounds.clone(),

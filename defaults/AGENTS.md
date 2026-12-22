@@ -1058,6 +1058,9 @@ What's about the user, never a look:
   drags to move through it.
 - `native_views`: `true` lets mods show web pages (`native_web`; macOS only,
   default `false`).
+- `native_view_origins`: where those pages may come from, as origins:
+  `"https://host"`, `"http://host:3000"`, or `"http://host:*"` for every port
+  (default `["http://127.0.0.1:*"]`, servers on this machine).
 - `telemetry`: `false` stops anonymous usage data and deletes what wasn't
   sent (on when absent; Settings → Privacy shows each report word for
   word, and `telemetry()` in mods). Once a day the app sends counts:
@@ -1155,9 +1158,13 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `import { native_web } from "gpui-component"`. `native_web("https://…")` shows a
   page in a system web view, which takes its own pointer and keyboard input. It
   sits beneath Herdr's own drawing, so popups cover it, and fills its parent
-  unless sized. It lasts until the last mod copy showing it closes. Creating one
-  on another system, or while the setting is off, throws. `herdr-app shot` shows
-  its place empty.
+  unless sized. It lasts until the last mod copy showing it closes; copies
+  naming the same address share one page. Creating one on another system, while
+  the setting is off, or for an origin not in `native_view_origins`, throws.
+  `herdr-app shot` shows its place empty.
+- A web page stays on those origins. A link that leads elsewhere or asks for a
+  new window opens in the person's browser if it is http(s); any other address
+  is refused.
 - Images and SVGs are referenced from `~/.config/herdr-app`:
   `image("mods/<name>/logo.svg")` (full color), `svg("mods/<name>/icon.svg")`
   (tinted with the text color). Saving an asset under `mods/` updates every

@@ -1,0 +1,114 @@
+//! The web view behind `native_web`: a `WKWebView` that is its own delegate, so that a page behaves
+//! as it would in a browser tab, within what [`super::route`] lets it reach.
+
+use super::{Place, Route, route};
+use block2::Block;
+use objc2::{
+    MainThreadMarker, MainThreadOnly, class, define_class, extern_class, msg_send,
+    rc::Retained,
+    runtime::{AnyObject, NSObject},
+};
+use objc2_app_kit::{NSResponder, NSView};
+use objc2_foundation::{NSRect, NSString, NSURL, NSURLRequest};
+
+#[link(name = "WebKit", kind = "framework")]
+unsafe extern "C" {}
+
+extern_class!(
+    /// WebKit's view; what a page needs of it is sent as messages.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    pub(super) struct WKWebView;
+);
+
+/// `WKNavigationActionPolicy`.
+const CANCEL: isize = 0;
+const ALLOW: isize = 1;
+/// `WKNavigationTypeLinkActivated`.
+const LINK_ACTIVATED: isize = 0;
+
+define_class!(
+    // SAFETY: WKWebView has no subclassing requirements beyond its designated initializer, and
+    // the delegate methods below have the signatures WebKit declares.
+    #[unsafe(super(WKWebView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "HerdrPage"]
+    pub(super) struct Page;
+
+    /// `WKNavigationDelegate`.
+    impl Page {
+        #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+        fn decide_navigation(&self, _: &AnyObject, action: &AnyObject, decide: &Block<dyn Fn(isize)>) {
+            // SAFETY: `action` is a WKNavigationAction; its target frame is nil for a new window.
+            let (url, place, link) = unsafe {
+                let frame: *mut AnyObject = msg_send![action, targetFrame];
+                let place = if frame.is_null() {
+                    Place::NewWindow
+                } else if msg_send![frame, isMainFrame] {
+                    Place::Page
+                } else {
+                    Place::Frame
+                };
+                let kind: isize = msg_send![action, navigationType];
+                (requested(action), place, kind == LINK_ACTIVATED)
+            };
+            // WebKit asks for the new window next, which is where its link is opened.
+            if place == Place::NewWindow {
+                return decide.call((ALLOW,));
+            }
+            let route = route(&url, place, link, &crate::settings::get().native_view_origins);
+            follow(&url, route);
+            decide.call((if route == Route::Load { ALLOW } else { CANCEL },));
+        }
+    }
+
+    /// `WKUIDelegate`.
+    impl Page {
+        /// A link or script asks for a new window: the page never gets one.
+        #[unsafe(method(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+        fn new_window(&self, _: &AnyObject, _: &AnyObject, action: &AnyObject, _: &AnyObject) -> *mut AnyObject {
+            let url = requested(action);
+            follow(&url, route(&url, Place::NewWindow, false, &[]));
+            std::ptr::null_mut()
+        }
+    }
+);
+
+impl Page {
+    /// A view loading `url`.
+    pub(super) fn open(url: &str) -> anyhow::Result<Retained<Self>> {
+        let mtm = MainThreadMarker::new().ok_or_else(|| anyhow::anyhow!("web views belong to the main thread"))?;
+        let address = NSURL::URLWithString(&NSString::from_str(url)).ok_or_else(|| anyhow::anyhow!("not a URL: {url}"))?;
+        let this = Self::alloc(mtm).set_ivars(());
+        // SAFETY: plain WebKit calls on the main thread. The view keeps weak references to its
+        // delegates, so being its own does not keep it alive.
+        unsafe {
+            let configuration: Retained<AnyObject> = msg_send![class!(WKWebViewConfiguration), new];
+            let preferences: Retained<AnyObject> = msg_send![&*configuration, preferences];
+            // Only what the person does opens a window, and with it their browser.
+            let _: () = msg_send![&*preferences, setJavaScriptCanOpenWindowsAutomatically: false];
+            let page: Retained<Self> = msg_send![super(this), initWithFrame: NSRect::ZERO, configuration: &*configuration];
+            let _: () = msg_send![&*page, setNavigationDelegate: &*page];
+            let _: () = msg_send![&*page, setUIDelegate: &*page];
+            // Pinch zooms the page, as in Safari (off by default in a bare web view).
+            let _: () = msg_send![&*page, setAllowsMagnification: true];
+            let _: *mut AnyObject = msg_send![&*page, loadRequest: &*NSURLRequest::requestWithURL(&address)];
+            Ok(page)
+        }
+    }
+}
+
+/// The address a `WKNavigationAction` asks for.
+fn requested(action: &AnyObject) -> String {
+    // SAFETY: `action` is a WKNavigationAction, whose request is never nil.
+    let request: Retained<NSURLRequest> = unsafe { msg_send![action, request] };
+    request.URL().and_then(|url| url.absoluteString()).map(|url| url.to_string()).unwrap_or_default()
+}
+
+fn follow(url: &str, route: Route) {
+    match route {
+        Route::Load => {}
+        Route::Browser => crate::links::open(&crate::links::Target::Url(url.to_owned())),
+        Route::Refuse => tracing::info!("native_web: refused to open {url}"),
+    }
+}

@@ -5,6 +5,9 @@
 //! it moves, clips and hides with its element. Its pixels never pass through GPUI's renderer.
 //!
 //! A page belongs to the mod copies that show it and is detached when the last of them closes.
+//!
+//! Which addresses load in the view, and which are handed to the person's browser, is one rule:
+//! [`route`].
 
 use gpui::AnyElement;
 use herdr_shell::{
@@ -13,31 +16,81 @@ use herdr_shell::{
     FrozenComponentRegistry, MaterializeRequest,
 };
 use std::sync::Arc;
+use url::Url;
 
-/// Whether a mod may create a native view here, and what to tell it when it may not.
-fn admit(enabled: bool) -> Result<(), String> {
+#[cfg(target_os = "macos")]
+mod page;
+
+/// Whether a mod may show `url` here, and what to tell it when it may not. `origins` is what the person
+/// allows, or None while native views are off.
+fn admit(url: &str, origins: Option<&[String]>) -> Result<(), String> {
     if !cfg!(target_os = "macos") {
         return Err("native views are only supported on macOS".into());
     }
-    if !enabled {
+    let Some(origins) = origins else {
         return Err("native views are off: set \"native_views\": true in settings.json".into());
+    };
+    match route(url, Place::Page, false, origins) {
+        Route::Load => Ok(()),
+        _ => Err(format!("native_web may not show {url:?}: add its origin to \"native_view_origins\" in settings.json")),
     }
-    Ok(())
 }
 
-/// The person's choice. `herdr-app check` loads a mod before any settings are applied, so it reads
-/// settings.json itself: a mod that uses these passes its check exactly when it would run.
-fn enabled() -> bool {
-    crate::settings::get().native_views || (crate::mods::checking() && crate::settings::load_person().is_ok_and(|person| person.native_views))
+/// The origins the person lets pages come from, or None while native views are off. `herdr-app check`
+/// loads a mod before any settings are applied, so it reads settings.json itself: a mod that uses
+/// these passes its check exactly when it would run.
+fn origins() -> Option<Vec<String>> {
+    if crate::mods::checking() {
+        let person = crate::settings::load_person().ok()?;
+        return person.native_views.then_some(person.native_view_origins);
+    }
+    let settings = crate::settings::get();
+    settings.native_views.then(|| settings.native_view_origins.clone())
 }
 
-/// The same reach `fetch` has: pages over http(s), nothing local.
-fn web_address(url: &str) -> Result<String, String> {
-    if url.starts_with("https://") || url.starts_with("http://") {
-        Ok(url.to_owned())
-    } else {
-        Err("native_web shows http(s) pages only".into())
+/// Where an address would be shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Place {
+    /// The view itself.
+    Page,
+    /// A frame inside the page.
+    Frame,
+    /// A window of its own: `target="_blank"`, `window.open`.
+    NewWindow,
+}
+
+/// What becomes of an address a page asks for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Route {
+    Load,
+    /// The person's default browser opens it.
+    Browser,
+    Refuse,
+}
+
+/// The view shows `origins` only. A link that leads elsewhere, and any new window, goes to the
+/// person's browser if it is http(s); nothing else is ever launched. Frames load any web content,
+/// as the page could show it without one.
+fn route(url: &str, place: Place, link: bool, origins: &[String]) -> Route {
+    let Ok(url) = Url::parse(url) else { return Route::Refuse };
+    let web = matches!(url.scheme(), "http" | "https");
+    match place {
+        Place::Page if web && origins.iter().any(|origin| has_origin(&url, origin)) => Route::Load,
+        Place::Page if web && link => Route::Browser,
+        Place::Frame if web || matches!(url.scheme(), "about" | "blob" | "data") => Route::Load,
+        Place::NewWindow if web => Route::Browser,
+        _ => Route::Refuse,
     }
+}
+
+/// Whether `url` is of `origin`: `https://host`, `http://host:3000`, or `http://host:*` for every port.
+fn has_origin(url: &Url, origin: &str) -> bool {
+    let (origin, any_port) = origin.strip_suffix(":*").map_or((origin, false), |origin| (origin, true));
+    Url::parse(origin).is_ok_and(|origin| {
+        origin.scheme() == url.scheme()
+            && origin.host() == url.host()
+            && (any_port || origin.port_or_known_default() == url.port_or_known_default())
+    })
 }
 
 /// The elements mods import from the shell's component module. Declared on every platform, so
@@ -51,13 +104,13 @@ pub fn components() -> FrozenComponentRegistry {
                     "native_web",
                     vec![ArgumentDescriptor::new("url", ArgumentSchema::String)],
                     move |args| {
-                        admit(enabled())?;
                         let Some(ComponentArgument::String(url)) = args.first() else { return Err("native_web needs a url".into()) };
-                        Ok(ComponentPayload::new(web_address(url)?))
+                        admit(url, origins().as_deref())?;
+                        Ok(ComponentPayload::new(url.clone()))
                     },
                 )])
                 .with_documentation(
-                    "An http(s) page in a system web view, composited beneath Herdr's own drawing: popups cover it, and it takes its own pointer and keyboard input. macOS only; needs `native_views: true` in settings.json. Fills its parent unless sized.",
+                    "An http(s) page in a system web view, composited beneath Herdr's own drawing: popups cover it, and it takes its own pointer and keyboard input. macOS only; needs `native_views: true` in settings.json, and the page's origin in `native_view_origins`. Fills its parent unless sized.",
                 ),
         )
         .expect("NativeWeb registers");
@@ -82,11 +135,8 @@ impl ComponentMaterializer for Native {
 mod mac {
     use gpui::{AnyElement, App, IntoElement as _, ParentElement as _, Refineable as _, Styled as _, div};
     use herdr_shell::MaterializeRequest;
-    use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
+    use objc2::{rc::Retained, runtime::AnyObject};
     use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr::NonNull};
-
-    #[link(name = "WebKit", kind = "framework")]
-    unsafe extern "C" {}
 
     /// One platform view and how many mod copies show it.
     struct Slot {
@@ -114,7 +164,7 @@ mod mac {
         let native = request.with_window_app(|window, cx| {
             let native = match attached(&url, window) {
                 Some(native) => native,
-                None => attach(url.clone(), make_view(&url)?, window, cx)?,
+                None => attach(url.clone(), super::page::Page::open(&url)?.into(), window, cx)?,
             };
             // Each mod copy showing the view holds it, once; its hold ends when the copy closes.
             let held = url.clone();
@@ -173,22 +223,6 @@ mod mac {
     pub(super) fn is_attached(url: &str) -> bool {
         SLOTS.with_borrow(|slots| slots.contains_key(url))
     }
-
-    fn make_view(url: &str) -> anyhow::Result<Retained<AnyObject>> {
-        let class = objc2::runtime::AnyClass::get(c"WKWebView").ok_or_else(|| anyhow::anyhow!("WebKit is not available"))?;
-        let text = objc2_foundation::NSString::from_str(url);
-        // SAFETY: plain WebKit calls on the main thread (render runs there).
-        unsafe {
-            let address: *mut AnyObject = msg_send![class!(NSURL), URLWithString: &*text];
-            anyhow::ensure!(!address.is_null(), "not a URL: {url}");
-            let view: Retained<AnyObject> = msg_send![class, new];
-            // Pinch zooms the page, as in Safari (off by default in a bare web view).
-            let _: () = msg_send![&*view, setAllowsMagnification: true];
-            let request: *mut AnyObject = msg_send![class!(NSURLRequest), requestWithURL: address];
-            let _: *mut AnyObject = msg_send![&*view, loadRequest: request];
-            Ok(view)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -201,26 +235,70 @@ mod tests {
         assert!(types.contains("native_web"), "native_web is missing from the typings");
     }
 
-    #[test]
-    fn elements_are_refused_where_they_cannot_work_and_until_enabled() {
-        if cfg!(target_os = "macos") {
-            assert_eq!(admit(true), Ok(()));
-            assert!(admit(false).unwrap_err().contains("native_views"));
-        } else {
-            for enabled in [false, true] {
-                assert!(admit(enabled).unwrap_err().contains("macOS"));
-            }
-        }
-        // Off unless the person turns it on.
-        assert!(!crate::settings::Person::default().native_views);
+    const LOCAL: &str = "http://127.0.0.1:43133/";
+
+    fn strings(origins: &[&str]) -> Vec<String> {
+        origins.iter().map(|origin| origin.to_string()).collect()
     }
 
     #[test]
-    fn a_web_view_takes_http_pages_only() {
-        assert!(web_address("https://example.com/a").is_ok());
-        for refused in ["file:///etc/hosts", "javascript:alert(1)", "example.com", ""] {
-            assert!(web_address(refused).is_err(), "{refused:?} was taken");
+    fn elements_are_refused_where_they_cannot_work_and_until_enabled() {
+        let person = crate::settings::Person::default();
+        // Off unless the person turns it on, and then for this machine only.
+        assert!(!person.native_views);
+        let origins = Some(&*person.native_view_origins);
+        if cfg!(target_os = "macos") {
+            assert_eq!(admit(LOCAL, origins), Ok(()));
+            assert!(admit(LOCAL, None).unwrap_err().contains("native_views"));
+            assert!(admit("https://example.com/", origins).unwrap_err().contains("native_view_origins"));
+        } else {
+            for origins in [None, origins] {
+                assert!(admit(LOCAL, origins).unwrap_err().contains("macOS"));
+            }
         }
+    }
+
+    #[test]
+    fn an_origin_is_matched_whole() {
+        let matches = |url: &str, origin: &str| has_origin(&Url::parse(url).unwrap(), origin);
+        assert!(matches(LOCAL, "http://127.0.0.1:*"));
+        assert!(matches(LOCAL, "http://127.0.0.1:43133"));
+        assert!(matches("https://example.com/a?b#c", "https://example.com"));
+        for (url, origin) in [
+            (LOCAL, "http://127.0.0.1"),
+            (LOCAL, "http://127.0.0.1:4313"),
+            (LOCAL, "https://127.0.0.1:*"),
+            ("http://127.0.0.1.evil.com:43133/", "http://127.0.0.1:*"),
+            ("http://127.0.0.1:43133@evil.com/", "http://127.0.0.1:*"),
+            ("https://sub.example.com/", "https://example.com"),
+            (LOCAL, "*"),
+            (LOCAL, ""),
+        ] {
+            assert!(!matches(url, origin), "{origin:?} let in {url}");
+        }
+    }
+
+    #[test]
+    fn a_page_stays_on_its_origins_and_opens_only_web_links_elsewhere() {
+        let origins = strings(&["http://127.0.0.1:*"]);
+        let route = |url, place, link| route(url, place, link, &origins);
+        let github = "https://github.com/pytorch/pytorch/pull/1";
+
+        assert_eq!(route(LOCAL, Place::Page, false), Route::Load);
+        assert_eq!(route(LOCAL, Place::Page, true), Route::Load);
+        assert_eq!(route(github, Place::Page, true), Route::Browser);
+        assert_eq!(route(github, Place::Page, false), Route::Refuse, "a script or redirect is no click");
+        assert_eq!(route(github, Place::NewWindow, false), Route::Browser);
+        assert_eq!(route(LOCAL, Place::NewWindow, false), Route::Browser);
+        assert_eq!(route("about:srcdoc", Place::Frame, false), Route::Load);
+        assert_eq!(route(github, Place::Frame, false), Route::Load);
+
+        for url in ["file:///etc/hosts", "javascript:alert(1)", "mailto:a@b.c", "ssh://host", "vscode://file/x", "blob:http://127.0.0.1/1", "example.com", ""] {
+            for place in [Place::Page, Place::NewWindow] {
+                assert_eq!(route(url, place, true), Route::Refuse, "{url:?} was taken in {place:?}");
+            }
+        }
+        assert_eq!(route("vscode://file/x", Place::Frame, true), Route::Refuse);
     }
 
     #[cfg(target_os = "macos")]
