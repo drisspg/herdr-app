@@ -1,19 +1,53 @@
 #!/bin/bash
-# The gh the test Pi Review server of scripts/herdr-review runs: reads pass, writes are refused.
-all=" $* "
-refuse() { echo "herdr-review: refused to write to GitHub: gh $1 …" >&2; exit 1; }
-gh=$(PATH=/opt/homebrew/bin:/usr/local/bin command -v gh) || { echo "gh is not installed" >&2; exit 127; }
+# The gh of Herdr Review (scripts/herdr-review), for its Pi Review server and in its terminals: only the
+# forms below, which read, run. Anything else is refused, so a form that is missing here is too.
+refuse() { echo "herdr-review: refused, it may write to GitHub: gh $1 …" >&2; exit 1; }
 
-case "${1:-}" in
-  auth) [ "${2:-}" = status ] || [ "${2:-}" = token ] || refuse "auth ${2:-}" ;;
-  api)
-    grep -qiE ' (--method|-X)[ =]*(POST|PUT|PATCH|DELETE)' <<< "$all" && refuse api
-    if [ "${2:-}" = graphql ]; then
-      # Queries only, given on the command line where they can be read.
-      grep -qiwE 'mutation|query=@.*|--input' <<< "$all" && refuse "api graphql"
-    elif grep -qE ' (-f|-F|--field|--raw-field|--input)[ =]?' <<< "$all" && ! grep -qiE ' (--method|-X)[ =]*GET' <<< "$all"; then
-      refuse api # fields make gh send a POST
-    fi ;;
-  *) refuse "${1:-}" ;;
+# Whether the arguments of gh api can only read: each is one of these, and fields come with GET or a query.
+reads() {
+  local endpoint='' method='' fields=0 queries=0 field
+  while [ $# -gt 0 ]; do
+    field=''
+    case "$1" in
+      --paginate|--slurp|--include|-i|--silent|--verbose) ;;
+      --method|-X) method=${2:-}; [ "$method" = GET ] || return 1; shift ;;
+      --method=GET|-XGET) method=GET ;;
+      --header|-H) case "${2:-}" in [Aa]ccept:*|X-GitHub-Api-Version:*) shift ;; *) return 1 ;; esac ;;
+      --jq|-q|--template|-t|--cache) shift ;;
+      --jq=*|--template=*|--cache=*) ;;
+      --field|-F|--raw-field|-f) field=${2:-}; [ -n "$field" ] || return 1; shift ;;
+      --field=*|--raw-field=*) field=${1#*=} ;;
+      -*) return 1 ;;
+      *) [ -z "$endpoint" ] || return 1; endpoint=${1#https://api.github.com} endpoint=${endpoint#/} ;;
+    esac
+    if [ -n "$field" ]; then
+      fields=1
+      case "$field" in
+        query=@*) return 1 ;; # a file, which isn't read here
+        query=*) queries=1; grep -qiwE 'mutation|subscription' <<< "$field" && return 1 ;;
+      esac
+    fi
+    shift
+  done
+  if [ "$endpoint" = graphql ]; then
+    [ "$queries" = 1 ]
+  else
+    [ -n "$endpoint" ] && { [ "$fields" = 0 ] || [ "$method" = GET ]; } # fields alone make gh send a POST
+  fi
+}
+
+case "${1:-} ${2:-}" in
+  "api "*) (shift; reads "$@") || refuse api ;;
+  "auth status") [ $# = 2 ] || refuse "auth status" ;; # -t prints the token
+  "pr view"|"pr diff"|"pr checks"|"pr list"|"pr status") ;;
+  "issue view"|"issue list"|"issue status") ;;
+  "run view"|"run list"|"run watch"|"workflow view"|"workflow list") ;;
+  "repo view"|"repo list"|"release view"|"release list"|"label list") ;;
+  "search "*|"--version "|"version "|"--help "|"help "*) ;;
+  *) refuse "${1:-} ${2:-}" ;;
 esac
+
+gh=${HERDR_REVIEW_GH:-$(PATH=/opt/homebrew/bin:/usr/local/bin command -v gh)}
+[ -n "$gh" ] || { echo "gh is not installed" >&2; exit 127; }
+unset GH_TOKEN # the one that keeps every other gh from writing
 exec "$gh" "$@"

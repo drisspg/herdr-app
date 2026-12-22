@@ -6,10 +6,14 @@
 #   scripts/herdr-review open PR_URL     show a PR in a tab of its own
 #   scripts/herdr-review stop            stop that server (quit the app with cmd-Q)
 #
-# It shares nothing with Herdr: its settings are in ~/.config/herdr-review, its terminals in the
-# herdr-core session "herdr-review". The server has its own port and state, starts no reviews by
-# itself, and reaches GitHub through scripts/herdr-review-gh, which refuses writes. PI_REVIEW_DIR
-# names the Pi Review checkout to run, built with `npm run build`.
+# Its settings are in ~/.config/herdr-review, its terminals in the herdr-core session "herdr-review". The
+# server has its own port and state and starts no reviews by itself. PI_REVIEW_DIR names the Pi Review
+# checkout to run, built with `npm run build`.
+#
+# What runs inside, a Pi among it, gets this window from `herdr-app`, this server from Pi Review's tools, and
+# no write to GitHub from gh, git push or ghstack (`isolate` below). That is a guard against mistakes, not a
+# sandbox: a program that names the other server's port or brings its own token gets through. The programs
+# themselves (herdr-core, gh, Pi) and the person's files are the installed ones.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -47,7 +51,8 @@ build() {
         <key>HERDR_APP_HOME</key><string>$home</string>
         <key>HC_SESSION</key><string>$session</string>
         <key>HERDR_APP_ID</key><string>herdr-review</string>
-        <key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>ZDOTDIR</key><string>$state/shell</string>
+        <key>PATH</key><string>$state/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     </dict>
 </dict></plist>
 PLIST
@@ -58,7 +63,17 @@ PLIST
 # A home with web views on, the person's own shortcuts, and a mod that shows Pi Review as a pane.
 prepare_home() {
   mkdir -p "$home/mods/review"
-  [ -e "$home/settings.json" ] || echo '{ "native_views": true, "telemetry": false }' > "$home/settings.json"
+  # Pages of this server only: another port of this machine may be the person's own Pi Review.
+  python3 - "$home/settings.json" "http://127.0.0.1:$port" "$state/bin/hc" <<'PY'
+import json, pathlib, sys
+
+path, origin, core = pathlib.Path(sys.argv[1]), *sys.argv[2:]
+settings = json.loads(path.read_text()) if path.exists() else {"telemetry": False}
+origins = settings.setdefault("native_view_origins", [])
+if origin not in origins:
+    origins.append(origin)
+path.write_text(json.dumps(settings | {"native_views": True, "core": core}, indent=2) + "\n")
+PY
   [ -e "$home/keys.json" ] || cp "$HOME/.config/herdr-app/keys.json" "$home/keys.json" 2>/dev/null || true
   # Skips the welcome tour.
   [ -e "$home/shared.json" ] || echo '{ "frame.welcomed": "herdr-review" }' > "$home/shared.json"
@@ -77,38 +92,74 @@ export default class Review extends View {
 JS
 }
 
-running() { [ -e "$state/server.pid" ] && kill -0 "$(cat "$state/server.pid")" 2>/dev/null; }
-
-start_server() {
-  running && return
-  mkdir -p "$state/bin"
+# The commands and environment of everything inside: $state/bin, and $state/env, which every zsh reads after
+# the person's own startup files, as those put their folders first on PATH.
+isolate() {
+  mkdir -p "$state/bin" "$state/shell"
   ln -sf "$PWD/scripts/herdr-review-gh" "$state/bin/gh"
-  # Pi Review opens Pi beside the page with the herdr-app on its PATH: this one, not the installed one.
-  printf '#!/bin/bash\nexec "%s" "$@"\n' "$app/Contents/MacOS/$name" > "$state/bin/herdr-app"
+  ln -sf "$PWD/scripts/herdr-review-hc" "$state/bin/hc"
+  printf '#!/bin/bash\n. "%s"\nexec "%s" "$@"\n' "$state/env" "$app/Contents/MacOS/$name" > "$state/bin/herdr-app"
   chmod +x "$state/bin/herdr-app"
   [ -e "$state/local.json" ] || echo '{ "piCommand": "~/dotfiles/scripts/pi-work" }' > "$state/local.json"
+  cat > "$state/env" <<ENV
+# Written by scripts/herdr-review. What a program sets for itself stays, except what guards GitHub.
+export HERDR_APP_HOME="\${HERDR_APP_HOME:-$home}" HC_SESSION="\${HC_SESSION:-$session}" ZDOTDIR="$state/shell"
+export PATH="$state/bin:\${PATH//"$state/bin:"/}"
+export PI_REVIEW_API_URL="\${PI_REVIEW_API_URL:-http://127.0.0.1:$port}" PI_PR_REVIEW_PORT="\${PI_PR_REVIEW_PORT:-$port}"
+export PI_REVIEW_STATE_PATH="\${PI_REVIEW_STATE_PATH:-$state/state.json}" PI_REVIEW_CACHE_DIR="\${PI_REVIEW_CACHE_DIR:-$state/cache}"
+export PI_REVIEW_LOCAL_CONFIG="\${PI_REVIEW_LOCAL_CONFIG:-$state/local.json}" PI_REVIEW_DISABLE_AUTO_REVIEWS=1 PI_REVIEW_ACTIVITY_SYNC=0
+# The gh in $state/bin drops this token; GitHub refuses any other gh that has it.
+export GH_TOKEN=herdr-review-is-read-only GIT_CONFIG_GLOBAL="$state/gitconfig" GHSTACKRC_PATH=/dev/null
+unset GITHUB_TOKEN
+ENV
+  {
+    printf '[include]\n\tpath = ~/.config/git/config\n\tpath = ~/.gitconfig\n[url "herdr-review-refuses-to-push-to-github:"]\n'
+    printf '\tpushInsteadOf = %s\n' {https,http,git}://github.com/ ssh://git@github.com/ {git,org-26752604,org-107212512,org-249142495}@github.com:
+  } > "$state/gitconfig"
+  local file
+  for file in .zshenv .zprofile .zshrc .zlogin; do
+    printf 'ZDOTDIR=$HOME\n[[ -r ~/%s ]] && source ~/%s\nsource "%s"\n' "$file" "$file" "$state/env" > "$state/shell/$file"
+  done
+}
+
+# The server that was started, while it runs. The file outlives a reboot, after which its number may be
+# another program's, such as the person's own Pi Review.
+server_pid() {
+  local pid at
+  { read -r pid at < "$state/server.pid"; } 2> /dev/null || return 1
+  [[ "$(ps -o command= -p "$pid")" == *dist-server/server.js* ]] && lsof -nP -a -p "$pid" -iTCP:"$at" -sTCP:LISTEN > /dev/null && echo "$pid"
+}
+
+start_server() {
+  server_pid > /dev/null && return
+  if [ "$port" = 43133 ] || lsof -nP -iTCP:"$port" -sTCP:LISTEN > /dev/null; then
+    echo "Port $port is another server's; set HERDR_REVIEW_PORT" >&2
+    exit 1
+  fi
   (
     cd "$pi_review"
     unset $(compgen -e | grep -E '^(PI|HC|HERDR)_' || true)
-    HERDR_APP_HOME="$home" HC_SESSION="$session" PI_REVIEW_LOCAL_CONFIG="$state/local.json" \
-      PATH="$state/bin:$PATH" PI_PR_REVIEW_PORT="$port" PI_REVIEW_STATE_PATH="$state/state.json" PI_REVIEW_CACHE_DIR="$state/cache" \
-      PI_REVIEW_DISABLE_AUTO_REVIEWS=1 PI_REVIEW_ACTIVITY_SYNC=0 nohup node dist-server/server.js > "$state/server.log" 2>&1 &
-    echo $! > "$state/server.pid"
+    . "$state/env"
+    nohup node dist-server/server.js > "$state/server.log" 2>&1 &
+    echo "$! $port" > "$state/server.pid"
   )
   for _ in $(seq 60); do
-    curl -fs -o /dev/null "http://127.0.0.1:$port/" && return
+    server_pid > /dev/null && curl -fs -o /dev/null "http://127.0.0.1:$port/" && return
     sleep 0.5
   done
   echo "Pi Review did not start: see $state/server.log" >&2
   exit 1
 }
 
-command_in_app() { HERDR_APP_HOME="$home" HC_SESSION="$session" "$app/Contents/MacOS/$name" "$@"; }
+command_in_app() { HERDR_APP_HOME="$home" HC_SESSION="$session" "$state/bin/herdr-app" "$@"; }
 
 start() {
   [ -d "$app" ] || build
+  isolate
   prepare_home
   start_server
+  # In case something else has started its core.
+  HC_SESSION="$session" "$state/bin/hc" isolate
   open ${HERDR_REVIEW_OPEN_FLAGS:-} "$app"
   for _ in $(seq 40); do
     command_in_app status > /dev/null 2>&1 && break
@@ -133,12 +184,14 @@ open_pr() {
 }
 
 stop() {
-  running && kill "$(cat "$state/server.pid")"
+  local pid
+  if pid=$(server_pid); then kill "$pid"; else echo "It does not run"; fi
   rm -f "$state/server.pid"
 }
 
 case "${1:-}" in
-  build|start|stop) "$1" ;;
+  build|start|stop|isolate) "$1" ;;
+  start-server|prepare-home) "${1/-/_}" ;; # steps of start, for the tests
   open) open_pr "${2:-}" ;;
-  *) sed -n '2,13s/^# \{0,1\}//p' "$0"; exit 2 ;;
+  *) sed -n '2,/^set /s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

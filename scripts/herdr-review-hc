@@ -1,0 +1,27 @@
+#!/bin/zsh -f
+# The hc of Herdr Review (scripts/herdr-review), for the app and in its terminals. A core that something else
+# starts gives its terminals the person's plain environment, so this one starts it, from a login shell that
+# has the app's. With "isolate" it gives a core that already runs the same.
+state=${0:a:h:h}
+core=$(PATH=$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin whence -p hc) || { echo "herdr-core is not installed" >&2; exit 127 }
+export HC_SESSION=${HC_SESSION:-herdr-review}
+
+server() {
+  local -a kept=(HOME USER LOGNAME SHELL TMPDIR LANG SSH_AUTH_SOCK XDG_STATE_HOME HC_SESSION) set=(ZDOTDIR=$state/shell)
+  local name
+  for name in $kept; do (( ${(P)+name} )) && set+=("$name=${(P)name}"); done
+  env -i $set /bin/zsh -lc 'exec "$0" server "$@"' $core "$@" > /dev/null
+}
+
+runs() {
+  zmodload zsh/net/socket
+  zsocket ${XDG_STATE_HOME:-$HOME/.local/state}/herdr-core/$HC_SESSION/$HC_SESSION.sock 2> /dev/null && exec {REPLY}>&-
+}
+
+case ${1:-} in
+  isolate) ! runs || [[ $($core exec -- printenv ZDOTDIR) == $state/shell ]] || server restart --fresh; exit ;;
+  update) echo "herdr-review: this core is the installed Herdr's too; update it there" >&2; exit 1 ;;
+  ''|-*|help|server) ;;
+  *) runs || server start ;;
+esac
+exec $core "$@"
