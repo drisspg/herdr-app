@@ -4,8 +4,8 @@
 //! view GPUI composites beneath its own drawing, so popups and anything painted later cover it, and
 //! it moves, clips and hides with its element. Its pixels never pass through GPUI's renderer.
 //!
-//! A page belongs to the mod copies that show it and is detached soon after the last of them closes:
-//! a mod that reloads is a new copy, and finds its page, with what was typed in it, still there.
+//! A page belongs to the mod copies that show it and is detached soon after the last of them closes. A mod
+//! that reloads finds its page, with what was typed in it, still there, also in a tab out of sight.
 //!
 //! Two rules say what a page gets: [`route`] which addresses load in it, and which are handed to the
 //! person's browser; [`PAGE_KEYS`] which keys it gets while it has the keyboard.
@@ -147,6 +147,9 @@ impl ComponentMaterializer for Native {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use mac::is_attached;
+
 #[cfg(target_os = "macos")]
 mod mac {
     use super::{PAGE_CONTEXT, PageEdit};
@@ -186,12 +189,15 @@ mod mac {
                 Some(slot) => slot,
                 None => attach(url.clone(), open_page(&url)?, window, cx)?,
             };
-            // Each mod copy showing the view holds it, once; its hold ends when the copy closes.
-            let held = url.clone();
-            effects.replace(format!("native-view:{url}"), "", window, cx, move |_| {
-                hold(&held, owner);
+            // Each mod copy showing the view holds it, once; its hold ends when the copy closes. A reload
+            // does not end it: in a tab out of sight the new code draws, and could hold it, much later.
+            let (held, copy) = (url.clone(), effects.clone());
+            effects.replace(format!("native-view:{url}"), "", window, cx, move |cx| {
+                if hold(&held, owner) {
+                    copy.on_view_release(cx, move |cx| release(held, owner, cx));
+                }
                 crate::mods::request(crate::mods::Request::PageAttached);
-                Box::new(move |cx: &mut App| release(held, owner, cx))
+                Box::new(|_| {})
             })?;
             Ok(slot)
         })?;
@@ -242,15 +248,16 @@ mod mac {
         SLOTS.with_borrow(|slots| slots.values().filter(|slot| slot.owners.contains(&view)).map(|slot| slot.native.focus_handle(cx)).collect())
     }
 
-    pub(super) fn hold(url: &str, owner: EntityId) {
+    /// Whether this is a new hold.
+    pub(super) fn hold(url: &str, owner: EntityId) -> bool {
         SLOTS.with_borrow_mut(|slots| {
-            if let Some(slot) = slots.get_mut(url) {
-                slot.owners.push(owner);
-            }
-        });
+            let slot = slots.get_mut(url).filter(|slot| !slot.owners.contains(&owner));
+            slot.map(|slot| slot.owners.push(owner)).is_some()
+        })
     }
 
-    /// How long a page nothing shows waits for a reloaded mod to show it again.
+    /// How long a page nothing shows waits for its mod to be loaded again: Herdr starts all mods anew
+    /// when their memory runs out.
     pub(super) const RELOAD: std::time::Duration = std::time::Duration::from_secs(2);
 
     /// Ends one hold. A page left without any is dropped after [`RELOAD`], and with it GPUI's handle,
@@ -280,7 +287,7 @@ mod mac {
     }
 
     #[cfg(test)]
-    pub(super) fn is_attached(url: &str) -> bool {
+    pub(crate) fn is_attached(url: &str) -> bool {
         SLOTS.with_borrow(|slots| slots.contains_key(url))
     }
 }

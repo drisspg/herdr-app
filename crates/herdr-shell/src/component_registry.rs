@@ -1419,6 +1419,15 @@ impl ComponentAppEffects {
         self.view.entity_id()
     }
 
+    /// Runs `done` once that root view is gone. An effect's cleanup runs at every reload too, which
+    /// gives the same view a new application.
+    pub fn on_view_release(&self, cx: &mut App, done: impl FnOnce(&mut App) + 'static) {
+        match self.view.upgrade() {
+            Some(view) => cx.observe_release(&view, |_, cx| done(cx)).detach(),
+            None => done(cx),
+        }
+    }
+
     pub fn replace(
         &self,
         key: impl Into<String>,

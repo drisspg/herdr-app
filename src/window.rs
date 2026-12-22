@@ -8142,6 +8142,69 @@ export default class TestSettings extends Settings {
         assert!(pane_focused(cx));
     }
 
+    /// A mod that shows the web page of its props.
+    #[cfg(target_os = "macos")]
+    const PAGE_MOD: &str = r#"import { View, div } from "gpui-kit";
+import { native_web } from "gpui-component";
+import { props } from "herdr";
+export default class Page extends View {
+  render() { return div().size_full().child(native_web(props().url)); }
+}
+"#;
+
+    #[cfg(target_os = "macos")]
+    fn run_and_draw(view: &gpui::Entity<super::AppWindow>, name: &str, args: serde_json::Value, cx: &mut gpui::VisualTestContext) {
+        cx.update(|window, cx| view.update(cx, |this, cx| this.run(name, args, window, cx)));
+        for _ in 0..3 {
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_web_page_lasts_until_its_pane_closes() {
+        in_own_process("web_page_reload");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn web_page_reload(cx: &mut gpui::TestAppContext) {
+        use crate::native_views::is_attached;
+        use serde_json::json;
+        if !running_alone("web_page_reload") {
+            return;
+        }
+        std::fs::create_dir_all(crate::mods::app_dir()).unwrap();
+        std::fs::write(crate::settings::path(), r#"{"native_views":true}"#).unwrap();
+        let (view, cx) = open_window(cx, "page", PAGE_MOD, json!({ "id": "root", "type": "block", "content": { "tab": "active" } }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.documents.entry(String::new()).or_default().available = true;
+            this.model.add_space("s", "", "/tmp", crate::model::Tab::new("first", "", "terminal", "t1"));
+            this.sync(window, cx);
+        }));
+        let pages = ["http://127.0.0.1:1/hidden", "http://127.0.0.1:1/shown"];
+        for url in pages {
+            run_and_draw(&view, "tab.new", json!({ "mod": "page", "props": { "url": url } }), cx);
+        }
+        assert_eq!(pages.map(is_attached), [true, true]);
+        // The mod is saved while one of its pages is out of sight.
+        std::fs::write(crate::mods::mods_dir().join("page/main.js"), format!("{PAGE_MOD}// changed\n")).unwrap();
+        cx.update(|window, cx| view.update(cx, |this, cx| this.files_changed(vec!["mods/page/main.js".into()], window, cx)));
+        cx.executor().advance_clock(std::time::Duration::from_secs(60));
+        cx.run_until_parked();
+        assert_eq!(pages.map(is_attached), [true, true]);
+
+        run_and_draw(&view, "tab.select", json!({ "index": 2 }), cx);
+        run_and_draw(&view, "tab.close", json!({}), cx);
+        cx.executor().advance_clock(std::time::Duration::from_secs(60));
+        cx.run_until_parked();
+        assert_eq!(pages.map(is_attached), [false, true]);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn a_web_page_has_the_keyboard_whenever_its_pane_does() {
@@ -8157,24 +8220,8 @@ export default class TestSettings extends Settings {
         }
         std::fs::create_dir_all(crate::mods::app_dir()).unwrap();
         std::fs::write(crate::settings::path(), r#"{"native_views":true}"#).unwrap();
-        let page = r#"import { View, div } from "gpui-kit";
-import { native_web } from "gpui-component";
-import { props } from "herdr";
-export default class Page extends View {
-  render() { return div().size_full().child(native_web(props().url)); }
-}
-"#;
-        let (view, cx) = open_window(cx, "page", page, json!({ "id": "root", "type": "block", "content": { "tab": "active" } }));
-        let run = |name: &str, args: serde_json::Value, cx: &mut gpui::VisualTestContext| {
-            cx.update(|window, cx| view.update(cx, |this, cx| this.run(name, args, window, cx)));
-            for _ in 0..3 {
-                cx.update(|window, cx| {
-                    window.simulate_next_frame(cx);
-                    window.draw(cx).clear(cx);
-                });
-                cx.run_until_parked();
-            }
-        };
+        let (view, cx) = open_window(cx, "page", PAGE_MOD, json!({ "id": "root", "type": "block", "content": { "tab": "active" } }));
+        let run = |name: &str, args: serde_json::Value, cx: &mut gpui::VisualTestContext| run_and_draw(&view, name, args, cx);
         // What has the keyboard, and the pane Herdr's commands act on.
         let holders = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| {
             let this = view.read(cx);
@@ -8185,6 +8232,7 @@ export default class Page extends View {
 
         // A tab with a terminal and a page beside it, then a tab with another page.
         cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.documents.entry(String::new()).or_default().available = true;
             this.model.add_space("s", "", "/tmp", crate::model::Tab::new("review", "", "terminal", "t1"));
             this.sync(window, cx);
         }));
@@ -8193,6 +8241,7 @@ export default class Page extends View {
         assert_eq!(holders(cx), has_keyboard(&first), "a new page takes the keyboard once it is there");
         run("tab.new", json!({ "mod": "page", "props": { "url": "http://127.0.0.1:1/b" } }), cx);
         let second = view.read_with(cx, |this, _| this.model.focused_pane().unwrap());
+        assert_ne!(first, second);
         assert_eq!(holders(cx), has_keyboard(&second));
 
         run("tab.select", json!({ "index": 1 }), cx);
