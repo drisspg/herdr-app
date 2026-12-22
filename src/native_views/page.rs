@@ -293,8 +293,6 @@ impl Page {
             let page: Retained<Self> = msg_send![super(this), initWithFrame: NSRect::ZERO, configuration: &*configuration];
             let _: () = msg_send![&*page, setNavigationDelegate: &*page];
             let _: () = msg_send![&*page, setUIDelegate: &*page];
-            // Pinch zooms the page, as in Safari (off by default in a bare web view).
-            let _: () = msg_send![&*page, setAllowsMagnification: true];
             page.load(&address);
             Ok(page)
         }

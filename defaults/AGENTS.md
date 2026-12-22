@@ -1168,7 +1168,8 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   show any site. `alert`, `confirm` and `prompt` show native dialogs on the
   window; a page out of sight gets "canceled" at once. A page whose first load
   fails says so and tries again; one that is shown stays when a link fails.
-  One that crashes is loaded again, up to three times a minute.
+  One that crashes is loaded again, up to three times a minute. What a page
+  stores belongs to its origin, port included: serve it from a fixed port.
 - A web page has the keyboard while its pane is the focused one, as a terminal
   does: after a click, `pane.go`, `pane.focus` or coming back to its tab. The mod
   needs no code for it.
