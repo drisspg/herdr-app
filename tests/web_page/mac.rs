@@ -4,9 +4,9 @@ mod page;
 mod route;
 
 use crate::{links::OPENED, settings::ORIGINS};
-use objc2::{MainThreadMarker, MainThreadOnly as _, msg_send, rc::Retained};
+use objc2::{MainThreadMarker, MainThreadOnly as _, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowStyleMask};
-use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest};
 use page::Page;
 use route::{Place, Route, route};
 use std::{
@@ -24,6 +24,10 @@ pub fn main() {
         ("a_dead_link_leaves_the_page_as_it_was", a_dead_link_leaves_the_page_as_it_was),
         ("a_crashed_page_is_loaded_again_unless_it_keeps_crashing", a_crashed_page_is_loaded_again_unless_it_keeps_crashing),
         ("a_crashed_page_waits_for_its_server", a_crashed_page_waits_for_its_server),
+        ("a_dialog_of_a_hidden_page_is_canceled", a_dialog_of_a_hidden_page_is_canceled),
+        ("a_dialog_ends_when_its_page_is_hidden_or_closed", a_dialog_ends_when_its_page_is_hidden_or_closed),
+        ("a_dialog_lets_the_app_quit", a_dialog_lets_the_app_quit),
+        ("return_answers_a_dialog_only_for_the_page_being_typed_in", return_answers_a_dialog_only_for_the_page_being_typed_in),
     ];
     let filter: Vec<String> = std::env::args().skip(1).filter(|arg| !arg.starts_with('-')).collect();
     let app = NSApplication::sharedApplication(mtm());
@@ -106,9 +110,10 @@ fn nobody() -> String {
     format!("http://{}", TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap())
 }
 
-/// A page in a pane: a view of the window.
+/// A page in a pane: a view of the window, which Herdr hides with its tab.
 struct Pane {
     window: Retained<NSWindow>,
+    pane: Retained<NSView>,
     page: Retained<Page>,
 }
 
@@ -140,7 +145,7 @@ impl Pane {
         pane.addSubview(&page);
         window.contentView().unwrap().addSubview(&pane);
         window.orderBack(None);
-        Self { window, page }
+        Self { window, pane, page }
     }
 }
 
@@ -225,6 +230,64 @@ fn a_crashed_page_waits_for_its_server() {
     run_for(Duration::from_secs(1));
     let site = Site::on(TcpListener::bind(origin.trim_start_matches("http://")).unwrap(), "");
     wait("it is asked for again", || site.times("/") == 1);
+}
+
+/// Asks something a moment after it is told to, as a page whose tab has been left would.
+const ASKS: &str = "<script>fetch('/ready'); addEventListener('hashchange', () => fetch('/' + confirm('Delete?')))</script>";
+
+fn ask(site: &Site, pane: &Pane) {
+    let address = NSURL::URLWithString(&NSString::from_str(&format!("{}/#ask", site.origin))).unwrap();
+    // SAFETY: a plain message to a live view.
+    let _: *mut AnyObject = unsafe { msg_send![&*pane.page, loadRequest: &*NSURLRequest::requestWithURL(&address)] };
+}
+
+fn a_dialog_of_a_hidden_page_is_canceled() {
+    let site = Site::new(ASKS);
+    let pane = Pane::open(&site.origin, &[&site.origin]);
+    wait("the page runs", || site.times("/ready") == 1);
+    pane.pane.setHidden(true);
+    ask(&site, &pane);
+    wait("the page has its answer", || site.times("/false") == 1 || pane.window.attachedSheet().is_some());
+    assert!(pane.window.attachedSheet().is_none(), "it covered what the person was doing");
+}
+
+fn a_dialog_ends_when_its_page_is_hidden_or_closed() {
+    let leave: [fn(&Pane); 2] = [|pane| pane.pane.setHidden(true), |pane| pane.page.removeFromSuperview()];
+    for leave in leave {
+        let site = Site::new(ASKS);
+        let pane = Pane::open(&site.origin, &[&site.origin]);
+        wait("the page runs", || site.times("/ready") == 1);
+        ask(&site, &pane);
+        wait("the dialog", || pane.window.attachedSheet().is_some());
+        leave(&pane);
+        wait("the page has its answer", || site.times("/false") == 1);
+        assert!(pane.window.attachedSheet().is_none());
+    }
+}
+
+fn a_dialog_lets_the_app_quit() {
+    let site = Site::new(ASKS);
+    let pane = Pane::open(&site.origin, &[&site.origin]);
+    wait("the page runs", || site.times("/ready") == 1);
+    ask(&site, &pane);
+    wait("the dialog", || pane.window.attachedSheet().is_some());
+    assert!(!pane.window.attachedSheet().unwrap().preventsApplicationTerminationWhenModal());
+}
+
+fn return_answers_a_dialog_only_for_the_page_being_typed_in() {
+    for typing in [true, false] {
+        let site = Site::new(ASKS);
+        let pane = Pane::open(&site.origin, &[&site.origin]);
+        wait("the page runs", || site.times("/ready") == 1);
+        pane.window.makeFirstResponder(typing.then_some(&*pane.page));
+        ask(&site, &pane);
+        wait("the dialog", || pane.window.attachedSheet().is_some());
+        // Return presses the default button.
+        let dialog = pane.window.attachedSheet().unwrap();
+        // SAFETY: a plain message to a live window.
+        let default: Option<Retained<AnyObject>> = unsafe { msg_send![&*dialog, defaultButtonCell] };
+        assert_eq!(default.is_some(), typing);
+    }
 }
 
 /// Clicks at a place in the window, from its lower left, as AppKit delivers a click.

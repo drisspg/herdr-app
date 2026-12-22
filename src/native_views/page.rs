@@ -8,7 +8,7 @@ use objc2::{
     rc::Retained, sel,
     runtime::{AnyObject, Bool, NSObject},
 };
-use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSResponder, NSTextField, NSView};
+use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSResponder, NSTextField, NSView, NSWindow};
 use objc2_foundation::{NSError, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, NSURLErrorFailingURLErrorKey, NSURLRequest, NSUndoManager};
 use std::{cell::{Cell, RefCell}, time::{Duration, Instant}};
 
@@ -38,6 +38,8 @@ pub(super) struct State {
     /// Whether the view shows a page of its site, and not nothing or one of our messages.
     loaded: Cell<bool>,
     crashes: RefCell<Vec<Instant>>,
+    /// The dialog last shown for the page.
+    dialog: RefCell<Option<Retained<NSAlert>>>,
 }
 
 define_class!(
@@ -68,6 +70,34 @@ define_class!(
         fn redo(&self, _: Option<&AnyObject>) {
             if self.ivars().undo.canRedo() {
                 self.ivars().undo.redo();
+            }
+        }
+    }
+
+    /// A page that is no longer in sight asks nothing.
+    impl Page {
+        #[unsafe(method(viewDidHide))]
+        fn hidden(&self) {
+            // SAFETY: WebKit's own handling of the same message, here and below.
+            let _: () = unsafe { msg_send![super(self), viewDidHide] };
+            self.leave();
+        }
+
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn moved(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidMoveToWindow] };
+            if self.window().is_none() {
+                self.leave();
+            }
+        }
+
+        /// Ends the page's dialog as Cancel does, if one is open.
+        #[unsafe(method(cancelDialog))]
+        fn cancel_dialog(&self) {
+            let Some(alert) = self.ivars().dialog.take() else { return };
+            let sheet = alert.window();
+            if let Some(window) = sheet.sheetParent() {
+                window.endSheet_returnCode(&sheet, NSAlertSecondButtonReturn);
             }
         }
     }
@@ -202,6 +232,7 @@ impl Page {
             address: address.clone(),
             loaded: Cell::new(false),
             crashes: RefCell::default(),
+            dialog: RefCell::new(None),
         });
         // SAFETY: plain WebKit calls on the main thread. The view keeps weak references to its
         // delegates, so being its own does not keep it alive.
@@ -239,14 +270,33 @@ impl Page {
         address.filter(|address| address.scheme().is_some_and(|scheme| scheme.to_string().starts_with("http")))
     }
 
+    /// GPUI hides and removes the view in the middle of its own work, and ending a dialog makes AppKit
+    /// call GPUI, so that waits for the next turn of the run loop.
+    fn leave(&self) {
+        if self.ivars().dialog.borrow().is_some() {
+            // SAFETY: a plain message to a live view, which it keeps alive until then.
+            let _: () = unsafe { msg_send![self, performSelector: sel!(cancelDialog), withObject: None::<&AnyObject>, afterDelay: 0.0f64] };
+        }
+    }
+
+    /// Whether what the person types goes to the page.
+    fn has_keyboard(&self, window: &NSWindow) -> bool {
+        window.firstResponder().and_then(|holder| holder.downcast::<NSView>().ok()).is_some_and(|view| view.isDescendantOf(self))
+    }
+
     /// Shows a page's dialog as a sheet on its window. `answer` gets whether OK ended it; the page's
-    /// script waits until then, and WebKit requires that it is always called.
+    /// script waits until then, and WebKit requires that it is always called. A page out of sight, or
+    /// behind another dialog, is answered at once as if canceled.
     fn ask(&self, message: &NSString, frame: &AnyObject, field: Option<&NSTextField>, cancel: bool, answer: impl Fn(bool) + 'static) {
-        let Some(window) = self.window() else { return answer(false) };
+        let Some(window) = self.window().filter(|window| !self.isHiddenOrHasHiddenAncestor() && window.attachedSheet().is_none()) else { return answer(false) };
         let alert = NSAlert::new(self.mtm());
         alert.setMessageText(&NSString::from_str(&format!("{} says", site(frame))));
         alert.setInformativeText(message);
-        alert.addButtonWithTitle(&NSString::from_str("OK"));
+        let ok = alert.addButtonWithTitle(&NSString::from_str("OK"));
+        if !self.has_keyboard(&window) {
+            // The person is typing elsewhere, and their next Return is not meant for this.
+            ok.setKeyEquivalent(&NSString::new());
+        }
         if cancel {
             // AppKit gives a button of this name the Escape key.
             alert.addButtonWithTitle(&NSString::from_str("Cancel"));
@@ -255,8 +305,11 @@ impl Page {
             alert.setAccessoryView(Some(field));
             alert.window().setInitialFirstResponder(Some(field));
         }
+        // Otherwise the app could not quit while it is open.
+        alert.window().setPreventsApplicationTerminationWhenModal(false);
         let ended = RcBlock::new(move |button| answer(button == NSAlertFirstButtonReturn));
         alert.beginSheetModalForWindow_completionHandler(&window, Some(&ended));
+        self.ivars().dialog.replace(Some(alert));
     }
 }
 

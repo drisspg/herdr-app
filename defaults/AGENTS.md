@@ -1164,7 +1164,8 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `native_view_origins`, throws. `herdr-app shot` shows its place empty.
 - A web page stays on those origins. A link that leads elsewhere or asks for a
   new window opens in the person's browser if it is http(s); any other address
-  is refused. `alert`, `confirm` and `prompt` show native dialogs on the window.
+  is refused. `alert`, `confirm` and `prompt` show native dialogs on the window;
+  a page out of sight gets "canceled" at once.
   A page whose first load fails says so and tries again; one that is shown
   stays when a link fails. One that crashes is loaded again, up to three times
   a minute.
