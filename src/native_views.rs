@@ -6,8 +6,8 @@
 //!
 //! A page belongs to the mod copies that show it and is detached when the last of them closes.
 //!
-//! Which addresses load in the view, and which are handed to the person's browser, is one rule:
-//! [`route`].
+//! Two rules say what a page gets: [`route`] which addresses load in it, and which are handed to the
+//! person's browser; [`PAGE_KEYS`] which keys it gets while it has the keyboard.
 
 use gpui::AnyElement;
 use herdr_shell::{
@@ -117,6 +117,52 @@ pub fn components() -> FrozenComponentRegistry {
     registry.freeze().expect("the native catalog freezes")
 }
 
+/// The keys a page is always offered first, each with the AppKit action it has in a page that leaves
+/// it: a web view takes no editing keys by itself, it expects them from an Edit menu.
+///
+/// Every other key bound in keys.json is Herdr's and never reaches the page: switching tabs and
+/// panes works the same from a page as from a terminal. A person gives the page more of them with
+/// `"terminal"` in the mod's section: `"mod:review": { "cmd-b": "terminal" }`. Keys nobody bound, plain
+/// letters among them, are the page's.
+#[cfg(any(target_os = "macos", test))]
+const PAGE_KEYS: [(&str, Option<&str>); 7] = [
+    ("cmd-a", Some("selectAll:")),
+    ("cmd-x", Some("cut:")),
+    ("cmd-c", Some("copy:")),
+    ("cmd-v", Some("paste:")),
+    ("cmd-z", Some("undo:")),
+    ("cmd-shift-z", Some("redo:")),
+    ("cmd-enter", None),
+];
+
+/// The key context around a page.
+#[cfg(any(target_os = "macos", test))]
+const PAGE_CONTEXT: &str = "WebPage";
+
+/// Does an AppKit action in the page.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(no_json)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct PageEdit(&'static str);
+
+/// Binds [`PAGE_KEYS`] closer to the page than any section of keys.json, so they win there.
+#[cfg(any(target_os = "macos", test))]
+pub fn page_bindings() -> impl Iterator<Item = gpui::KeyBinding> {
+    PAGE_KEYS.into_iter().map(|(keys, edit)| match edit {
+        Some(selector) => gpui::KeyBinding::new(keys, PageEdit(selector), Some(PAGE_CONTEXT)),
+        None => gpui::KeyBinding::new(keys, gpui::NoAction, Some(PAGE_CONTEXT)),
+    })
+}
+
+/// Lets what keys.json binds act before the page sees the key.
+#[cfg(target_os = "macos")]
+fn reserve_shortcuts(page: &gpui::NativeView) {
+    page.reserve_action::<herdr_shell::action::ShellAction>();
+    page.reserve_action::<crate::keys::CommandBinding>();
+    crate::macos::reserve_actions(page);
+}
+
 struct Native;
 
 impl ComponentMaterializer for Native {
@@ -133,13 +179,16 @@ impl ComponentMaterializer for Native {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use gpui::{AnyElement, App, IntoElement as _, ParentElement as _, Refineable as _, Styled as _, div};
+    use super::{PAGE_CONTEXT, PageEdit};
+    use gpui::{AnyElement, App, InteractiveElement as _, IntoElement as _, ParentElement as _, Refineable as _, Styled as _, div};
     use herdr_shell::MaterializeRequest;
-    use objc2::{rc::Retained, runtime::AnyObject};
+    use objc2::{msg_send, rc::Retained, runtime::{AnyObject, Sel}};
     use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr::NonNull};
 
     /// One platform view and how many mod copies show it.
-    struct Slot {
+    #[derive(Clone)]
+    pub(super) struct Slot {
+        view: Retained<AnyObject>,
         native: gpui::NativeView,
         window: gpui::AnyWindowHandle,
         owners: usize,
@@ -161,9 +210,9 @@ mod mac {
         }
         let url = request.payload().downcast_ref::<String>().ok_or_else(|| anyhow::anyhow!("not a native element"))?.clone();
         let effects = request.app_effects()?;
-        let native = request.with_window_app(|window, cx| {
-            let native = match attached(&url, window) {
-                Some(native) => native,
+        let slot = request.with_window_app(|window, cx| {
+            let slot = match attached(&url, window) {
+                Some(slot) => slot,
                 None => attach(url.clone(), super::page::Page::open(&url)?.into(), window, cx)?,
             };
             // Each mod copy showing the view holds it, once; its hold ends when the copy closes.
@@ -172,29 +221,40 @@ mod mac {
                 hold(&held);
                 Box::new(move |_: &mut App| release(&held))
             })?;
-            Ok(native)
+            Ok(slot)
         })?;
-        Ok(wrapper.child(native).into_any_element())
+        let Slot { view, native, .. } = slot;
+        Ok(wrapper
+            .key_context(PAGE_CONTEXT)
+            .on_action(move |PageEdit(selector): &PageEdit, _, _| {
+                let selector = Sel::register(&std::ffi::CString::new(*selector).expect("a selector"));
+                // SAFETY: a live view, and an action that takes its sender.
+                let _: bool = unsafe { msg_send![&*view, tryToPerform: selector, with: std::ptr::null::<AnyObject>()] };
+            })
+            .child(native)
+            .into_any_element())
     }
 
     /// The view already attached to this window for `url`.
-    fn attached(url: &str, window: &gpui::Window) -> Option<gpui::NativeView> {
-        SLOTS.with_borrow(|slots| slots.get(url).filter(|slot| slot.window == window.window_handle()).map(|slot| slot.native.clone()))
+    fn attached(url: &str, window: &gpui::Window) -> Option<Slot> {
+        SLOTS.with_borrow(|slots| slots.get(url).filter(|slot| slot.window == window.window_handle()).cloned())
     }
 
     /// Puts `view` in the window, hidden until its element is painted.
-    pub(super) fn attach(url: String, view: Retained<AnyObject>, window: &mut gpui::Window, cx: &mut App) -> anyhow::Result<gpui::NativeView> {
+    pub(super) fn attach(url: String, view: Retained<AnyObject>, window: &mut gpui::Window, cx: &mut App) -> anyhow::Result<Slot> {
         let pointer = NonNull::new(Retained::as_ptr(&view) as *mut c_void).expect("a live view");
         // SAFETY: `view` is a live NSView in no view hierarchy; GPUI retains it and owns its place.
         let native = unsafe { gpui::NativeView::new(pointer, window, cx) }?;
         // Shown for the frame or two the view trails its element after a move or resize.
         native.set_background(crate::settings::color("background"), cx);
+        super::reserve_shortcuts(&native);
         SLOTS.with_borrow_mut(|slots| {
             let owners = slots.get(&url).map_or(0, |old| old.owners);
             tracing::debug!("native view attached: {url}");
-            slots.insert(url, Slot { native: native.clone(), window: window.window_handle(), owners });
-        });
-        Ok(native)
+            let slot = Slot { view, native, window: window.window_handle(), owners };
+            slots.insert(url, slot.clone());
+            Ok(slot)
+        })
     }
 
     pub(super) fn hold(url: &str) {
@@ -299,6 +359,34 @@ mod tests {
             }
         }
         assert_eq!(route("vscode://file/x", Place::Frame, true), Route::Refuse);
+    }
+
+    /// GPUI offers a page every key but those whose first binding is Herdr's (`reserve_shortcuts`).
+    #[gpui::test]
+    fn herdrs_shortcuts_come_before_the_page_except_its_own_keys(cx: &mut gpui::TestAppContext) {
+        let keys = r#"{
+            "global": { "cmd-1": "tab.select:1", "cmd-j": "mod.open:ask", "cmd-b": "layout.toggle:sidebar", "cmd-alt-left": "pane.go:left",
+                        "cmd-c": "terminal.copy", "cmd-enter": "pane.zoom", "cmd-shift-enter": "pane.zoom", "cmd-z": "pane.zoom" },
+            "terminal": { "cmd-f": "terminal.search" },
+            "mod:review": { "cmd-b": "terminal", "cmd-k": "app.help" }
+        }"#;
+        cx.update(|cx| crate::keys::install(crate::keys::parse(keys, cx).unwrap(), cx));
+        let contexts = ["Herdr", "Mod mod=review", PAGE_CONTEXT].map(|context| gpui::KeyContext::parse(context).unwrap());
+        let bound = |keys: &'static str| {
+            let keymap = cx.update(|cx| cx.key_bindings());
+            let (bindings, _) = keymap.borrow().bindings_for_input(&[gpui::Keystroke::parse(keys).unwrap()], &contexts);
+            bindings.first().map(|binding| binding.action().boxed_clone())
+        };
+        for keys in ["cmd-1", "cmd-j", "cmd-alt-left", "cmd-shift-enter", "cmd-k"] {
+            assert!(bound(keys).is_some_and(|action| action.as_any().is::<herdr_shell::action::ShellAction>()), "{keys} went to the page");
+        }
+        for (keys, edit) in PAGE_KEYS {
+            let action = bound(keys).and_then(|action| action.as_any().downcast_ref::<PageEdit>().map(|edit| edit.0));
+            assert_eq!(action, edit, "{keys}");
+        }
+        for keys in ["j", "shift-c", "enter", "escape", "cmd-enter", "cmd-f", "cmd-b"] {
+            assert!(bound(keys).is_none(), "{keys} never reached the page");
+        }
     }
 
     #[cfg(target_os = "macos")]

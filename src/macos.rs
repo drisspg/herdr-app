@@ -23,6 +23,15 @@ pub fn action(name: &str) -> Option<Box<dyn Action>> {
     }
 }
 
+/// Lets this module's actions act before a web page sees their keys.
+pub fn reserve_actions(page: &NativeView) {
+    page.reserve_action::<Quit>();
+    page.reserve_action::<Hide>();
+    page.reserve_action::<HideOthers>();
+    page.reserve_action::<ShowAll>();
+    page.reserve_action::<Settings>();
+}
+
 /// Builds the menu bar again. macOS takes each item's key from the keymap
 /// when the bar is built, so this runs after keys.json loads, and when the
 /// layouts or the shown layout change.

@@ -4,12 +4,12 @@
 use super::{Place, Route, route};
 use block2::{Block, RcBlock};
 use objc2::{
-    MainThreadMarker, MainThreadOnly, class, define_class, extern_class, msg_send,
+    DefinedClass as _, MainThreadMarker, MainThreadOnly, class, define_class, extern_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, Bool, NSObject},
 };
 use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSResponder, NSTextField, NSView};
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest, NSUndoManager};
 
 #[link(name = "WebKit", kind = "framework")]
 unsafe extern "C" {}
@@ -33,7 +33,31 @@ define_class!(
     #[unsafe(super(WKWebView))]
     #[thread_kind = MainThreadOnly]
     #[name = "HerdrPage"]
+    #[ivars = Retained<NSUndoManager>]
     pub(super) struct Page;
+
+    impl Page {
+        /// Views use their window's undo history unless they have their own: with that, undoing in
+        /// one page would take back what was typed in another.
+        #[unsafe(method_id(undoManager))]
+        fn undo_manager(&self) -> Option<Retained<NSUndoManager>> {
+            Some(self.ivars().clone())
+        }
+
+        #[unsafe(method(undo:))]
+        fn undo(&self, _: Option<&AnyObject>) {
+            if self.ivars().canUndo() {
+                self.ivars().undo();
+            }
+        }
+
+        #[unsafe(method(redo:))]
+        fn redo(&self, _: Option<&AnyObject>) {
+            if self.ivars().canRedo() {
+                self.ivars().redo();
+            }
+        }
+    }
 
     /// `WKNavigationDelegate`.
     impl Page {
@@ -103,7 +127,7 @@ impl Page {
     pub(super) fn open(url: &str) -> anyhow::Result<Retained<Self>> {
         let mtm = MainThreadMarker::new().ok_or_else(|| anyhow::anyhow!("web views belong to the main thread"))?;
         let address = NSURL::URLWithString(&NSString::from_str(url)).ok_or_else(|| anyhow::anyhow!("not a URL: {url}"))?;
-        let this = Self::alloc(mtm).set_ivars(());
+        let this = Self::alloc(mtm).set_ivars(NSUndoManager::new(mtm));
         // SAFETY: plain WebKit calls on the main thread. The view keeps weak references to its
         // delegates, so being its own does not keep it alive.
         unsafe {

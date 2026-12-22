@@ -305,6 +305,8 @@ pub fn install(bindings: Vec<KeyBinding>, cx: &mut App) {
     cx.clear_key_bindings();
     cx.bind_keys(kit);
     cx.bind_keys(bindings);
+    #[cfg(any(target_os = "macos", test))]
+    cx.bind_keys(crate::native_views::page_bindings());
     cx.bind_keys([
         KeyBinding::new(ESCAPE_HATCH, ShellAction::new("app.reset"), None),
         KeyBinding::new("escape", ShellAction::new("overlay.close"), Some("Overlay")),

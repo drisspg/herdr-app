@@ -1165,6 +1165,10 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
 - A web page stays on those origins. A link that leads elsewhere or asks for a
   new window opens in the person's browser if it is http(s); any other address
   is refused. `alert`, `confirm` and `prompt` show native dialogs on the window.
+- While a web page has the keyboard, the keys in keys.json still act and never
+  reach it, except cmd-A/X/C/V/Z, shift-cmd-Z and cmd-Enter, which are the
+  page's; so is every unbound key. `"mod:<name>": { "cmd-b": "terminal" }` gives
+  that mod's page one more.
 - Images and SVGs are referenced from `~/.config/herdr-app`:
   `image("mods/<name>/logo.svg")` (full color), `svg("mods/<name>/icon.svg")`
   (tinted with the text color). Saving an asset under `mods/` updates every
