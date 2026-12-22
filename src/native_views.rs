@@ -70,13 +70,14 @@ enum Route {
 
 /// The view shows `origins` only. A link that leads elsewhere, and any new window, goes to the
 /// person's browser if it is http(s); nothing else is ever launched. Frames load any web content,
-/// as the page could show it without one.
+/// as the page could show it without one. `about:blank` is where the view's own messages are shown.
 fn route(url: &str, place: Place, link: bool, origins: &[String]) -> Route {
     let Ok(url) = Url::parse(url) else { return Route::Refuse };
     let web = matches!(url.scheme(), "http" | "https");
     match place {
         Place::Page if web && origins.iter().any(|origin| has_origin(&url, origin)) => Route::Load,
         Place::Page if web && link => Route::Browser,
+        Place::Page if url.as_str() == "about:blank" => Route::Load,
         Place::Frame if web || matches!(url.scheme(), "about" | "blob" | "data") => Route::Load,
         Place::NewWindow if web => Route::Browser,
         _ => Route::Refuse,
@@ -375,6 +376,7 @@ mod tests {
         assert_eq!(route(LOCAL, Place::Page, true), Route::Load);
         assert_eq!(route(github, Place::Page, true), Route::Browser);
         assert_eq!(route(github, Place::Page, false), Route::Refuse, "a script or redirect is no click");
+        assert_eq!(route("about:blank", Place::Page, false), Route::Load);
         assert_eq!(route(github, Place::NewWindow, false), Route::Browser);
         assert_eq!(route(LOCAL, Place::NewWindow, false), Route::Browser);
         assert_eq!(route("about:srcdoc", Place::Frame, false), Route::Load);

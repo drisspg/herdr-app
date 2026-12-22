@@ -66,7 +66,7 @@ gpui_macos = { package = "gpui-pre-macos", version = "=0.3.14", features = ["ren
 block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["block2", "NSAlert", "NSApplication", "NSButton", "NSControl", "NSDockTile", "NSResponder", "NSTextField", "NSView", "NSWindow"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSGeometry", "NSString", "NSURL", "NSURLRequest", "NSUndoManager"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSDictionary", "NSError", "NSGeometry", "NSString", "NSURL", "NSURLError", "NSURLRequest", "NSUndoManager"] }
 
 [target.'cfg(windows)'.dependencies]
 gpui_windows = { package = "gpui-pre-windows", version = "=0.3.14", features = ["render-to-image"] }

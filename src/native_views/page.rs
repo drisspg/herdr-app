@@ -5,11 +5,11 @@ use super::{Place, Route, route};
 use block2::{Block, RcBlock};
 use objc2::{
     DefinedClass as _, MainThreadMarker, MainThreadOnly, class, define_class, extern_class, msg_send,
-    rc::Retained,
+    rc::Retained, sel,
     runtime::{AnyObject, Bool, NSObject},
 };
 use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSResponder, NSTextField, NSView};
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest, NSUndoManager};
+use objc2_foundation::{NSError, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, NSURLErrorFailingURLErrorKey, NSURLRequest, NSUndoManager};
 
 #[link(name = "WebKit", kind = "framework")]
 unsafe extern "C" {}
@@ -83,6 +83,43 @@ define_class!(
             let route = route(&url, place, link, &crate::settings::get().native_view_origins);
             follow(&url, route);
             decide.call((if route == Route::Load { ALLOW } else { CANCEL },));
+        }
+
+        /// WebKit leaves the view blank for good. A server on this machine is often only starting
+        /// or restarting, so the page says what is wrong and asks again until it is there.
+        #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+        fn unreachable(&self, _: &AnyObject, _: Option<&AnyObject>, error: &NSError) {
+            // A refused or replaced navigation ends here too, and is no fault of the server's.
+            // SAFETY: a constant of Foundation's.
+            if *error.domain() != *unsafe { NSURLErrorDomain } || error.code() == NSURLErrorCancelled {
+                return;
+            }
+            // SAFETY: Foundation puts the NSURL that failed under this key.
+            let Some(address) = error.userInfo().objectForKey(unsafe { NSURLErrorFailingURLErrorKey }).and_then(|url| url.downcast::<NSURL>().ok()) else { return };
+            let text = NSString::from_str(&unreachable_page(&address.host().map(|host| host.to_string()).unwrap_or_default(), &error.localizedDescription().to_string()));
+            // SAFETY: plain messages to a live view, which the delayed one keeps alive until then.
+            unsafe {
+                let _: *mut AnyObject = msg_send![self, loadHTMLString: &*text, baseURL: None::<&NSURL>];
+                let _: () = msg_send![self, performSelector: sel!(retry:), withObject: &*address, afterDelay: 2.0f64];
+            }
+        }
+
+        #[unsafe(method(retry:))]
+        fn retry(&self, address: &NSURL) {
+            // Its pane has closed.
+            if self.window().is_none() {
+                return;
+            }
+            // SAFETY: a plain message to a live view.
+            let _: *mut AnyObject = unsafe { msg_send![self, loadRequest: &*NSURLRequest::requestWithURL(address)] };
+        }
+
+        /// A crashed page is a blank view too.
+        #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+        fn crashed(&self, _: &AnyObject) {
+            tracing::warn!("native_web: the page's process ended; loading it again");
+            // SAFETY: a plain message to a live view.
+            let _: *mut AnyObject = unsafe { msg_send![self, reload] };
         }
     }
 
@@ -178,6 +215,15 @@ fn site(frame: &AnyObject) -> String {
         0 => host.to_string(),
         port => format!("{host}:{port}"),
     }
+}
+
+fn unreachable_page(host: &str, reason: &str) -> String {
+    let text = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;");
+    format!(
+        "<meta name=color-scheme content='light dark'><body style='font: 13px -apple-system; padding: 16px'>Can’t reach {}. {} Trying again…",
+        text(host),
+        text(reason)
+    )
 }
 
 /// The address a `WKNavigationAction` asks for.
